@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="si">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#faf9fd">
+<meta name="robots" content="noindex">
+<title>StudyBloom • A/L 2027 Study Hub</title>
+<link rel="icon" href="bloom.svg">
+<link rel="stylesheet" href="app.css">
+<link rel="stylesheet" href="tools.css">
+<script defer src="plan.js"></script>
+<script defer src="study-tools.js"></script>
+<script defer src="app.js"></script>
+<script defer src="profiles.js"></script>
+<script defer src="tools.js"></script>
+</head>
+<body class="locked">
+<section id="entry">
+ <div class="welcome">
+  <div class="brand"><img src="bloom.svg" alt="">StudyBloom</div>
+  <div class="welcome-art"><img src="study.svg" alt=""></div>
+  <div class="welcome-body">
+   <div id="entry-clock" class="sl-entry-pill">🇱🇰 Sri Lanka Time...</div>
+   <div class="kicker">A/L 2027 &nbsp; · &nbsp; MATHS STREAM</div>
+   <h1>ඔයාගේ profile එක තෝරන්න</h1>
+   <div class="profile-grid">
+    <button type="button" data-user="theekshana"><span class="avatar theekshana">T</span><b>Theekshana</b><small class="sm">Study Plan · Gym · Sleep</small></button>
+    <button type="button" data-user="ashinsha"><span class="avatar ashinsha">A</span><b>Ashinsha</b><small class="sm">Study Plan · Gym · Sleep</small></button>
+   </div>
+   <p class="sm">එක් එක් නමට වෙනම සටහන් Firebase Firestore cloud database එකේ සුරැකෙනවා. Link එක තියෙන අයට නම තෝරාගෙන ඒවා බලන්න සහ වෙනස් කරන්න පුළුවන්.</p>
+  </div>
+ </div>
+</section>
+<aside>
+ <a class="brand" href="#week"><img src="bloom.svg" alt="">StudyBloom</a>
+ <nav id="nav" aria-label="ප්‍රධාන මෙනුව"></nav>
+ <div class="foot">
+  <div class="target"><span id="goal"></span><div>සූදානම් වෙන දවස<strong>01 August 2027</strong></div></div>
+  <button type="button" data-action="backup" id="backup"></button>
+  <small id="save" role="status"></small>
+ </div>
+</aside>
+<main>
+ <div id="sl-bar" class="sl-bar" role="region" aria-label="ශ්‍රී ලංකා දිනය සහ වේලාව">
+  <div class="sl-bar-main">
+   <span class="sl-live-dot" aria-hidden="true"></span>
+   <span class="sl-tag">🇱🇰 SL Time</span>
+   <strong id="sl-time">--:--:--</strong>
+   <span class="sl-sep">·</span>
+   <span id="sl-date">----</span>
+  </div>
+  <div class="sl-bar-right">
+   <span id="sl-now-task" class="sl-now-pill"></span>
+   <button type="button" id="sl-today-btn" class="sl-today-btn" data-action="goToday">📍 අද දවසට</button>
+  </div>
+ </div>
+ <div class="toptools">
+  <button type="button" id="connection" data-action="account" aria-label="Sync status"></button>
+  <button type="button" id="timerkey" data-action="timer" aria-label="Study timer"></button>
+  <button type="button" class="iconbtn" data-action="theme" id="theme" aria-label="Light or dark mode"></button>
+  <button type="button" class="iconbtn" data-action="print" id="print" aria-label="Print"></button>
+  <button type="button" id="who" data-action="account"></button>
+ </div>
+ <header id="header"></header>
+ <section id="page"></section>
+</main>
+<dialog id="dialog"></dialog>
+<div id="notice" role="status"></div>
+<noscript>මෙම සැලැස්ම සඳහා JavaScript සක්‍රිය කරන්න. <a href="docs/StudyBloom-Guide-2027.pdf">Study Guide</a> • <a href="docs/StudyBloom-Planner-2027.pdf">Weekly Planner</a></noscript>
+</body>
+</html>

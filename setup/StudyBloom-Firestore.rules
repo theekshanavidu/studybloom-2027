@@ -1,0 +1,21 @@
+// For a dedicated StudyBloom project. Preserve unrelated, restrictive rules
+// inside the documents block if another app also uses this database.
+// Public card selection permits anyone to read and change these two profiles.
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /studyBloom2027/{profile} {
+      function isStudyProfile() {
+        return profile in ['theekshana', 'ashinsha'];
+      }
+      allow get: if isStudyProfile();
+      allow create, update: if isStudyProfile()
+        && request.resource.data.keys().hasOnly(['profile', 'schema', 'payload', 'updatedAt'])
+        && request.resource.data.profile == profile
+        && request.resource.data.schema == 1
+        && request.resource.data.payload is string
+        && request.resource.data.payload.size() <= 750000
+        && request.resource.data.updatedAt == request.time;
+    }
+  }
+}
