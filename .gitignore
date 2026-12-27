@@ -1,3 +1,9 @@
 StudyBloom-GitHub-2027/
 .DS_Store
 Thumbs.db
+StudyBloomAndroid/.gradle/
+StudyBloomAndroid/build/
+StudyBloomAndroid/app/build/
+StudyBloomAndroid/local.properties
+StudyBloomAndroid/.idea/
+*.iml

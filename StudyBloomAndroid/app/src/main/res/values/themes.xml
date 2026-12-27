@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.StudyBloom" parent="Theme.MaterialComponents.DayNight.NoActionBar">
+        <item name="colorPrimary">@color/sb_purple</item>
+        <item name="colorPrimaryVariant">@color/sb_purple_dark</item>
+        <item name="colorOnPrimary">#FFFFFF</item>
+        <item name="android:windowBackground">@color/sb_bg</item>
+        <item name="android:statusBarColor">@color/sb_bg</item>
+        <item name="android:navigationBarColor">@color/sb_bg</item>
+    </style>
+
+    <style name="Theme.StudyBloom.Alarm" parent="Theme.MaterialComponents.NoActionBar">
+        <item name="colorPrimary">@color/sb_purple</item>
+        <item name="android:windowFullscreen">false</item>
+        <item name="android:statusBarColor">#211847</item>
+        <item name="android:navigationBarColor">#1A4D6D</item>
+    </style>
+</resources>

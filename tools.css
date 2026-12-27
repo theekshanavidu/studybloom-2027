@@ -283,6 +283,40 @@ html[data-theme=dark]{color-scheme:dark;--base:#171724;--ink:#f3f2ff;--line:#393
   .jump-strip a,.jump-strip button{font-size:.76rem;padding:5px 9px}
 }
 @media print{
-  .sl-bar,.jump-strip,.now-badge{display:none!important}
+  .sl-bar,.jump-strip,.now-badge,.android-bar,#android-alarms-btn{display:none!important}
   .period-group{break-inside:avoid}
+}
+
+/* ==================== ANDROID AUTO ALARM & NOTIFICATION UI ==================== */
+.android-tool-btn{background:var(--lav);color:var(--pur);padding:6px 11px;border-radius:999px;font-size:.82rem;font-weight:700;gap:5px;white-space:nowrap}
+.android-tool-btn.needs-perm{background:#fff1de;color:#995011;border:1px solid #f2cc92}
+.android-bar{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;padding:12px 14px;border-radius:14px;background:linear-gradient(105deg,#efeaff,#e8f4ff);border:1px solid #d5c8fb;margin-top:12px}
+.android-bar.warn{background:linear-gradient(105deg,#fff5e6,#ffebe6);border-color:#f3cb94}
+.android-bar-info{display:flex;flex-direction:column;gap:2px;font-size:.86rem}
+.android-bar-actions{display:flex;gap:6px;flex-wrap:wrap}
+.android-bar-actions button{font-size:.8rem;padding:6px 11px}
+.android-warn-badge{display:inline-flex;align-items:center;padding:2px 8px;border-radius:999px;background:#fef3c7;color:#92400e;font-size:.72rem;font-weight:700;margin-left:6px}
+.perm-grid{display:grid;gap:8px;margin-top:8px}
+.perm-item{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px 12px;border-radius:12px;border:1px solid var(--line);background:var(--base);font-size:.87rem}
+.perm-item.ok{border-left:4px solid #16a34a}
+.perm-item.missing{border-left:4px solid #d97706;background:#fffaf0}
+.android-cat-row{align-items:flex-start;padding:9px 10px;border-radius:11px;border:1px solid var(--line);background:var(--base);margin-top:7px}
+.upcoming-list{display:grid;gap:7px;max-height:300px;overflow-y:auto;margin-top:8px;padding-right:2px}
+.upcoming-row{display:flex;align-items:flex-start;gap:10px;padding:9px 11px;border-radius:12px;border:1px solid var(--line);border-left:4px solid var(--pur);background:var(--base);font-size:.84rem}
+.upcoming-row.is-alarm{border-left-color:#d97706;background:#fff8eb}
+.upcoming-row.departure{border-left-color:#0f9d73}
+.upcoming-row.bedtime{border-left-color:#5b47c2}
+.upcoming-row.breaks_habits{border-left-color:#278abf}
+.up-time{min-width:68px;font-size:.75rem;color:var(--muted);line-height:1.35;text-align:center;flex:none}
+.up-body{display:flex;flex-direction:column;gap:2px;min-width:0}
+.up-body small{color:var(--muted);line-height:1.4}
+
+[data-theme=dark] .android-tool-btn.needs-perm{background:#432d18;color:#ffcb8f;border-color:#785124}
+[data-theme=dark] .android-bar{background:linear-gradient(105deg,#2c234d,#1a3147);border-color:#4b3d7d}
+[data-theme=dark] .android-bar.warn{background:linear-gradient(105deg,#3f2f18,#3d2326);border-color:#785328}
+[data-theme=dark] .perm-item.missing{background:#3a2f1a}
+[data-theme=dark] .upcoming-row.is-alarm{background:#3b2e18}
+@media(max-width:600px){
+  .android-tool-btn span{display:none}
+  .android-tool-btn{padding:6px 8px}
 }
