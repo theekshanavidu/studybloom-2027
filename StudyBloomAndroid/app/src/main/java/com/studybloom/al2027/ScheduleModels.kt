@@ -55,6 +55,39 @@ data class ScheduledEvent(
     val profileName: String
 )
 
+data class OverrideTask(
+    val period: String,
+    val start: String,
+    val end: String,
+    val task: String,
+    val kind: String
+)
+
+data class DayOverride(
+    val date: String,
+    val wake: String = "",
+    val bed: String = "",
+    val gymOff: Boolean = false,
+    val gymOn: Boolean = false,
+    val gymStart: String = "",
+    val gymDuration: Int = 0,
+    val dayType: String = "",
+    val reason: String = "",
+    val replaceBlocks: Boolean = false,
+    val extraTasks: List<OverrideTask> = emptyList()
+)
+
+data class CustomAlarm(
+    val id: String,
+    val date: String,
+    val time: String,
+    val title: String,
+    val body: String,
+    val isAlarm: Boolean,
+    val repeat: String,
+    val enabled: Boolean
+)
+
 data class ScheduleState(
     val profile: String,
     val profileName: String,
@@ -63,7 +96,9 @@ data class ScheduleState(
     val weekSched: Map<Int, DaySchedule>,
     val rampStage: Int,
     val weeks: List<WeekPlan>,
-    val counts: StudyCounts
+    val counts: StudyCounts,
+    val dayOverrides: Map<String, DayOverride> = emptyMap(),
+    val customAlarms: List<CustomAlarm> = emptyList()
 ) {
     companion object {
         fun defaultFor(profile: String): ScheduleState {
@@ -87,6 +122,10 @@ data class ScheduleState(
 
         fun fromPreferences(prefs: SchedulePreferences): ScheduleState {
             val profile = prefs.activeProfile
+            val fsRaw = prefs.getFirestoreDb(profile)
+            if (!fsRaw.isNullOrBlank()) {
+                return fromFirestoreDb(profile, fsRaw)
+            }
             val base = defaultFor(profile)
             val raw = prefs.getPayload(profile) ?: return base
             return try {
@@ -162,6 +201,158 @@ data class ScheduleState(
                     rampStage = obj.optInt("rampStage", 1).coerceIn(1, 3),
                     weeks = weeksList,
                     counts = counts
+                )
+            } catch (_: Exception) {
+                base
+            }
+        }
+
+        fun fromFirestoreDb(profile: String, rawDbJson: String): ScheduleState {
+            val base = defaultFor(profile)
+            return try {
+                val root = JSONObject(rawDbJson)
+                val extra = root.optJSONObject("extra") ?: JSONObject()
+
+                val sObj = extra.optString("sleep_cfg_v3", "").takeIf { it.startsWith("{") }?.let { JSONObject(it) }
+                val sleep = if (sObj != null) {
+                    SleepConfig(
+                        classWake = validTime(sObj.optString("classWake"), base.sleepCfg.classWake),
+                        normalWake = validTime(sObj.optString("normalWake"), base.sleepCfg.normalWake),
+                        prepMins = sObj.optInt("prepMins", base.sleepCfg.prepMins).coerceIn(5, 60),
+                        sleepHours = sObj.optDouble("sleepHours", base.sleepCfg.sleepHours).coerceIn(4.0, 10.0)
+                    )
+                } else base.sleepCfg
+
+                val gObj = extra.optString("gym_cfg_v2", "").takeIf { it.startsWith("{") }?.let { JSONObject(it) }
+                val gym = if (gObj != null) {
+                    val dArr = gObj.optJSONArray("days")
+                    val daysSet = mutableSetOf<Int>()
+                    if (dArr != null) {
+                        for (i in 0 until dArr.length()) {
+                            val v = dArr.optInt(i, -1)
+                            if (v in 0..6) daysSet.add(v)
+                        }
+                    } else daysSet.addAll(base.gymCfg.days)
+                    GymConfig(
+                        enabled = gObj.optBoolean("enabled", base.gymCfg.enabled),
+                        days = daysSet,
+                        start = validTime(gObj.optString("start"), base.gymCfg.start),
+                        duration = gObj.optInt("duration", base.gymCfg.duration).coerceIn(30, 240)
+                    )
+                } else base.gymCfg
+
+                val schedMap = defaultWeekSchedule().toMutableMap()
+                val wObj = extra.optString("week_sched", "").takeIf { it.startsWith("{") }?.let { JSONObject(it) }
+                if (wObj != null) {
+                    for (i in 0..6) {
+                        val d = wObj.optJSONObject(i.toString()) ?: continue
+                        val def = schedMap[i]!!
+                        val t = d.optString("type", def.type).takeIf { it in VALID_TYPES } ?: def.type
+                        schedMap[i] = DaySchedule(
+                            type = t,
+                            earlyClass = d.optBoolean("earlyClass", def.earlyClass),
+                            label = d.optString("label", def.label)
+                        )
+                    }
+                }
+
+                // Apply week swaps (swap0..swap30)
+                val weeksList = MutableList(31) { idx ->
+                    val mapped = extra.optString("swap$idx", idx.toString()).toIntOrNull()
+                        ?.takeIf { it in 0..30 } ?: idx
+                    DEFAULT_WEEKS[mapped]
+                }
+
+                // Parse day overrides (day_ovr_YYYY-MM-DD) and custom alarms (calarm_*)
+                val overrides = mutableMapOf<String, DayOverride>()
+                val alarms = mutableListOf<CustomAlarm>()
+                val keys = extra.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    val v = extra.optString(k, "")
+                    if (k.startsWith("day_ovr_") && v.startsWith("{")) {
+                        try {
+                            val o = JSONObject(v)
+                            val dateIso = k.removePrefix("day_ovr_")
+                            val tArr = o.optJSONArray("extraTasks")
+                            val tasks = mutableListOf<OverrideTask>()
+                            if (tArr != null) {
+                                for (i in 0 until tArr.length()) {
+                                    val t = tArr.optJSONObject(i) ?: continue
+                                    val st = t.optString("start", "")
+                                    if (!Regex("^\\d{2}:\\d{2}$").matches(st)) continue
+                                    tasks.add(
+                                        OverrideTask(
+                                            period = t.optString("period", "afternoon"),
+                                            start = st,
+                                            end = t.optString("end", ""),
+                                            task = t.optString("task", "Catch-up"),
+                                            kind = t.optString("kind", "review")
+                                        )
+                                    )
+                                }
+                            }
+                            overrides[dateIso] = DayOverride(
+                                date = dateIso,
+                                wake = o.optString("wake", ""),
+                                bed = o.optString("bed", ""),
+                                gymOff = o.optBoolean("gymOff", false),
+                                gymOn = o.optBoolean("gymOn", false),
+                                gymStart = o.optString("gymStart", ""),
+                                gymDuration = o.optInt("gymDuration", 0),
+                                dayType = o.optString("dayType", ""),
+                                reason = o.optString("reason", ""),
+                                replaceBlocks = o.optBoolean("replaceBlocks", false),
+                                extraTasks = tasks
+                            )
+                        } catch (_: Exception) {
+                        }
+                    } else if (k.startsWith("calarm_") && v.startsWith("{")) {
+                        try {
+                            val o = JSONObject(v)
+                            val tm = o.optString("time", "")
+                            if (Regex("^\\d{2}:\\d{2}$").matches(tm)) {
+                                alarms.add(
+                                    CustomAlarm(
+                                        id = k,
+                                        date = o.optString("date", ""),
+                                        time = tm,
+                                        title = o.optString("title", "StudyBloom Reminder"),
+                                        body = o.optString("body", "කාලසටහන බලන්න!"),
+                                        isAlarm = o.optBoolean("isAlarm", false),
+                                        repeat = o.optString("repeat", "once"),
+                                        enabled = o.optBoolean("enabled", true)
+                                    )
+                                )
+                            }
+                        } catch (_: Exception) {
+                        }
+                    }
+                }
+
+                // Compute live ticks counts (habits / errors / reviews)
+                val ticksObj = root.optJSONObject("ticks") ?: JSONObject()
+                var openErrors = 0
+                var dueReviews = 0
+                val eKeys = extra.keys()
+                while (eKeys.hasNext()) {
+                    val ek = eKeys.next()
+                    if (ek.startsWith("error_") && !ticksObj.optBoolean(ek, false)) openErrors++
+                    if (ek.startsWith("repeat_")) dueReviews++ // approximate open revision cards
+                }
+
+                val ramp = extra.optString("ramp_stage", "1").toIntOrNull()?.coerceIn(1, 3) ?: 1
+                ScheduleState(
+                    profile = base.profile,
+                    profileName = base.profileName,
+                    sleepCfg = sleep,
+                    gymCfg = gym,
+                    weekSched = schedMap,
+                    rampStage = ramp,
+                    weeks = weeksList,
+                    counts = StudyCounts(dueReviews = dueReviews, openErrors = openErrors),
+                    dayOverrides = overrides,
+                    customAlarms = alarms
                 )
             } catch (_: Exception) {
                 base

@@ -43,8 +43,12 @@
     clearTimeout(syncTimer);
     const run = () => {
       try {
-        const payload = buildAndroidPayload();
-        if (payload) window.AndroidBridge.syncSchedule(JSON.stringify(payload));
+        if (typeof window.AndroidBridge.syncFirestoreDb === 'function') {
+          window.AndroidBridge.syncFirestoreDb(session.id, people[session.id] || session.id, JSON.stringify(db));
+        } else {
+          const payload = buildAndroidPayload();
+          if (payload) window.AndroidBridge.syncSchedule(JSON.stringify(payload));
+        }
       } catch (e) {
         console.warn('Android sync error', e);
       }
@@ -52,6 +56,7 @@
     if (immediate) run();
     else syncTimer = setTimeout(run, 250);
   }
+  window.syncAndroidAlarms = syncAndroidAlarms;
 
   function getStatusSafe() {
     try {
@@ -151,7 +156,8 @@
         '<div class="row">' +
           btn('androidTestAlarm', '⏰ Alarm Test (5s)', 'primary grow') +
           btn('androidTestNotif', '🔔 Notification Test', 'border grow') +
-          btn('androidResched', '🔄 Reschedule', 'tinted') +
+          btn('androidFbSync', '☁️ Firebase Sync', 'tinted') +
+          btn('androidResched', '🔄 Reschedule', 'border') +
         '</div>' +
         '<div class="subline"><h3>3. ඊළඟට Auto එන්න තියෙන Alarms &amp; Notifications</h3>' + upcomingHtml + '</div>' +
       '</div>'
@@ -272,6 +278,16 @@
       syncAndroidAlarms(true);
       toast('🔄 සියලු Alarms & Notifications නැවත සකස් කළා!');
       setTimeout(openAndroidAlarmModal, 150);
+    } else if (act === 'androidFbSync') {
+      try {
+        if (typeof window.AndroidBridge.forceFirebaseAlarmSync === 'function') {
+          window.AndroidBridge.forceFirebaseAlarmSync();
+          toast('☁️ Firebase Firestore දත්ත වලින් Alarms sync කරමින්...');
+        } else {
+          syncAndroidAlarms(true);
+        }
+      } catch { }
+      setTimeout(openAndroidAlarmModal, 600);
     } else if (act === 'androidReqNotif') {
       try { window.AndroidBridge.requestNotificationPermission(); } catch { }
     } else if (act === 'androidReqExact') {

@@ -163,8 +163,12 @@ class MainActivity : AppCompatActivity() {
         pendingNavTarget = intent?.getStringExtra(EXTRA_TARGET_ROUTE)
         webView.loadUrl(START_URL)
 
-        // Ensure alarms are always armed even on first launch before clicking a profile
+        // Ensure alarms are always armed & synced from Firebase Firestore
         AlarmScheduler.rescheduleAll(this)
+        FirestoreSyncManager.schedulePeriodicBackgroundSync(this)
+        FirestoreSyncManager.syncNowAsync(this) { updated ->
+            if (updated) runOnUiThread { if (pageLoaded) notifyWebStatusChanged() }
+        }
         requestNotificationPermissionIfNeeded()
     }
 
@@ -178,6 +182,9 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         AlarmScheduler.rescheduleAll(this)
+        FirestoreSyncManager.syncNowAsync(this) { updated ->
+            if (updated) runOnUiThread { if (pageLoaded) notifyWebStatusChanged() }
+        }
         if (pageLoaded) notifyWebStatusChanged()
     }
 
@@ -188,8 +195,19 @@ class MainActivity : AppCompatActivity() {
         webView.evaluateJavascript("window.onAndroidNavigate && window.onAndroidNavigate($quoted);", null)
     }
 
-    private fun notifyWebStatusChanged() {
+    fun notifyWebStatusChanged() {
         webView.evaluateJavascript("window.onAndroidStatusChanged && window.onAndroidStatusChanged();", null)
+    }
+
+    fun deliverHttpResult(reqId: String, status: Int, body: String) {
+        val qId = JSONObject.quote(reqId)
+        val qBody = JSONObject.quote(body)
+        runOnUiThread {
+            webView.evaluateJavascript(
+                "window.__onAndroidHttpDone && window.__onAndroidHttpDone($qId, $status, $qBody);",
+                null
+            )
+        }
     }
 
     private fun openExternal(uri: Uri) {

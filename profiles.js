@@ -133,4 +133,4 @@ window.addEventListener('online',()=>{for(const p of activeSessions.values())if(
 window.addEventListener('offline',()=>{if(session)status(session,'Offline · local only',true)});
 window.addEventListener('pagehide',()=>{if(session?.dirty)syncProfile()});
 document.addEventListener('visibilitychange',()=>{if(session&&(session.dirty||!document.hidden))syncProfile()});
-setInterval(()=>{if(session&&!document.hidden&&!dialog.open)syncProfile()},60000);
+setInterval(()=>{if(session&&!document.hidden&&!dialog.open)syncProfile()},20000);

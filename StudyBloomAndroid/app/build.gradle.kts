@@ -63,6 +63,8 @@ val syncWebAssets by tasks.registering(Sync::class) {
             "app.js",
             "profiles.js",
             "tools.js",
+            "ai-agent.js",
+            "ai-agent.css",
             "android-bridge.js",
             "bloom.svg",
             "study.svg",

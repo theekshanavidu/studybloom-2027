@@ -105,10 +105,60 @@ function getGymCfg() {
     return { ...def, days: [...def.days] };
   }
 }
-function isGymDay(dIdx) {
+/* ==================== DATE OVERRIDES & CUSTOM ALARMS ==================== */
+function dateISOFor(weekIdx = w, dIdx = day) {
+  return dt(weekIdx, dIdx).toISOString().slice(0, 10);
+}
+function getDayOverride(iso) {
+  if (!iso || typeof db === 'undefined' || !db?.extra) return null;
+  try {
+    const raw = db.extra['day_ovr_' + iso];
+    if (!raw) return null;
+    const obj = JSON.parse(raw);
+    return obj && typeof obj === 'object' ? obj : null;
+  } catch {
+    return null;
+  }
+}
+function getAllCustomAlarms() {
+  if (typeof db === 'undefined' || !db?.extra) return [];
+  return Object.entries(db.extra)
+    .filter(([k]) => k.startsWith('calarm_'))
+    .map(([key, v]) => {
+      try {
+        const o = JSON.parse(v);
+        if (!o || typeof o !== 'object') return null;
+        return { ...o, key };
+      } catch {
+        return null;
+      }
+    })
+    .filter(Boolean)
+    .sort((a, b) => String(a.date || '').localeCompare(String(b.date || '')) || String(a.time || '').localeCompare(String(b.time || '')));
+}
+function getCustomAlarmsForDate(iso) {
+  return getAllCustomAlarms()
+    .filter(a => a.enabled !== false && (a.repeat === 'daily' || a.date === iso))
+    .sort((a, b) => String(a.time || '').localeCompare(String(b.time || '')));
+}
+
+function isGymDay(dIdx, weekIdx = w) {
   if (!isGymEnabledProfile()) return false;
+  const ovr = getDayOverride(dateISOFor(weekIdx, dIdx));
+  if (ovr && ovr.gymOff === true) return false;
+  if (ovr && ovr.gymOn === true) return true;
   const g = getGymCfg();
   return g.enabled && g.days.includes(dIdx);
+}
+function getEffectiveGymCfg(dIdx, weekIdx = w) {
+  const g = getGymCfg();
+  const ovr = getDayOverride(dateISOFor(weekIdx, dIdx));
+  if (!ovr) return g;
+  return {
+    ...g,
+    start: /^\d{2}:\d{2}$/.test(ovr.gymStart || '') ? ovr.gymStart : g.start,
+    duration: Number.isFinite(+ovr.gymDuration) && +ovr.gymDuration >= 30 && +ovr.gymDuration <= 240 ? +ovr.gymDuration : g.duration
+  };
 }
 
 function getWeekSched() {
@@ -131,45 +181,64 @@ function getWeekSched() {
   }
 }
 
-function getEffectiveDayType(dIdx) {
+function getEffectiveDayType(dIdx, weekIdx = w) {
+  const ovr = getDayOverride(dateISOFor(weekIdx, dIdx));
+  if (ovr && ovr.dayType && Object.hasOwn(PLAN.dayTypeMeta, ovr.dayType)) return ovr.dayType;
   const s = getWeekSched()[String(dIdx)];
   return s ? s.type : 'A';
 }
-function isEarlyClassDay(dIdx) {
+function isEarlyClassDay(dIdx, weekIdx = w) {
+  const ovr = getDayOverride(dateISOFor(weekIdx, dIdx));
+  if (ovr && ovr.dayType && Object.hasOwn(PLAN.dayTypeMeta, ovr.dayType)) {
+    return ['C', 'D', 'B_EARLY'].includes(ovr.dayType);
+  }
   const s = getWeekSched()[String(dIdx)];
   if (!s) return false;
   return Boolean(s.earlyClass || s.type === 'C' || s.type === 'D' || s.type === 'B_EARLY');
 }
 
-function dayNeedsEarlyWake(idx) {
-  const earlyClass = isEarlyClassDay(idx);
-  const g = getGymCfg();
-  const earlyGym = isGymDay(idx) && parseMins(g.start) <= 390;
+function dayNeedsEarlyWake(idx, weekIdx = w) {
+  const earlyClass = isEarlyClassDay(idx, weekIdx);
+  const g = getEffectiveGymCfg(idx, weekIdx);
+  const earlyGym = isGymDay(idx, weekIdx) && parseMins(g.start) <= 390;
   return { earlyClass, earlyGym, early: earlyClass || earlyGym };
 }
 
-function getWakeBedInfo(dIdx) {
+function getWakeBedInfo(dIdx, weekIdx = w) {
   const cfg = getSleepCfg();
-  const g = getGymCfg();
+  const todayIso = dateISOFor(weekIdx, dIdx);
+  const nextIso = plusDays(todayIso, 1);
+  const ovrToday = getDayOverride(todayIso);
+  const ovrTomorrow = getDayOverride(nextIso);
+  const g = getEffectiveGymCfg(dIdx, weekIdx);
   const nextIdx = (dIdx + 1) % 7;
-  const todayFlags = dayNeedsEarlyWake(dIdx);
-  const tomorrowFlags = dayNeedsEarlyWake(nextIdx);
-  const calcWake = flags => {
-    if (flags.earlyGym) return Math.min(parseMins(cfg.classWake), parseMins(g.start) - cfg.prepMins);
+  const nextWeekIdx = dIdx === 6 ? Math.min(30, weekIdx + 1) : weekIdx;
+  const todayFlags = dayNeedsEarlyWake(dIdx, weekIdx);
+  const tomorrowFlags = dayNeedsEarlyWake(nextIdx, nextWeekIdx);
+  const calcWake = (flags, gymCfg, ovr) => {
+    if (ovr && /^\d{2}:\d{2}$/.test(ovr.wake || '')) return parseMins(ovr.wake);
+    if (flags.earlyGym) return Math.min(parseMins(cfg.classWake), parseMins(gymCfg.start) - cfg.prepMins);
     if (flags.earlyClass) return parseMins(cfg.classWake);
     return parseMins(cfg.normalWake);
   };
-  const todayWakeMins = calcWake(todayFlags);
-  const tomorrowWakeMins = calcWake(tomorrowFlags);
-  const tonightBedMins = (tomorrowWakeMins - cfg.sleepHours * 60 + 1440) % 1440;
+  const gNext = getEffectiveGymCfg(nextIdx, nextWeekIdx);
+  const todayWakeMins = calcWake(todayFlags, g, ovrToday);
+  const tomorrowWakeMins = calcWake(tomorrowFlags, gNext, ovrTomorrow);
+  const tonightBedMins = (ovrToday && /^\d{2}:\d{2}$/.test(ovrToday.bed || ''))
+    ? parseMins(ovrToday.bed)
+    : (tomorrowWakeMins - cfg.sleepHours * 60 + 1440) % 1440;
   // For night timeline math relative to today's day (midnight = 1440)
   const tonightBedRel = tonightBedMins < 360 ? tonightBedMins + 1440 : tonightBedMins;
   return {
     cfg,
-    todayEarly: todayFlags.early,
+    todayIso,
+    nextIso,
+    ovrToday,
+    ovrTomorrow,
+    todayEarly: todayFlags.early || Boolean(ovrToday?.wake && parseMins(ovrToday.wake) <= 345),
     todayEarlyClass: todayFlags.earlyClass,
     todayEarlyGym: todayFlags.earlyGym,
-    tomorrowEarly: tomorrowFlags.early,
+    tomorrowEarly: tomorrowFlags.early || Boolean(ovrTomorrow?.wake && parseMins(ovrTomorrow.wake) <= 345),
     tomorrowEarlyClass: tomorrowFlags.earlyClass,
     tomorrowEarlyGym: tomorrowFlags.earlyGym,
     nextIdx,
@@ -187,8 +256,8 @@ function getWakeBedInfo(dIdx) {
 }
 
 function renderSleepStrip(dIdx) {
-  const info = getWakeBedInfo(dIdx);
-  const g = getGymCfg();
+  const info = getWakeBedInfo(dIdx, w);
+  const g = getEffectiveGymCfg(dIdx, w);
   const leaveMins = info.todayWakeMins + info.cfg.prepMins;
   const todaySub = info.todayEarlyGym
     ? 'වි. ' + info.cfg.prepMins + 'න් ලෑස්ති වී ' + fmtSI(parseMins(g.start)) + ' 🏋️ Gym පිටත්වීම'
@@ -198,32 +267,49 @@ function renderSleepStrip(dIdx) {
   const tomorrowSub = info.tomorrowEarlyClass
     ? '🏫 හෙට උදේ 6:00 පන්ති! · අද රෑම alarm දාන්න'
     : info.tomorrowEarlyGym
-      ? '🏋️ හෙට උදේ ' + fmtSI(parseMins(g.start)) + ' Gym! · අද රෑම alarm දාන්න'
+      ? '🏋️ හෙට උදේ ' + fmtSI(parseMins(getEffectiveGymCfg(info.nextIdx, dIdx === 6 ? Math.min(30, w + 1) : w).start)) + ' Gym! · අද රෑම alarm දාන්න'
       : 'සාමාන්‍ය දවසක් · අද රෑම alarm දාන්න';
+  const ovrHtml = info.ovrToday
+    ? '<div class="ai-ovr-banner"><div><strong>🤖 AI විශේෂ සැලැස්ම (' + esc(info.todayIso) + '):</strong> ' + esc(info.ovrToday.reason || 'වෙනස් කළ කාලසටහන') + '</div>' + btn('clearOvr-' + info.todayIso, '↺ සාමාන්‍ය පරිදි', 'border') + '</div>'
+    : '';
+  const customAlarms = getCustomAlarmsForDate(info.todayIso);
+  const calarmHtml = customAlarms.length
+    ? '<div class="calarm-chips">' + customAlarms.map(a =>
+        '<span class="calarm-chip' + (a.isAlarm ? ' ring' : '') + '">' +
+          (a.isAlarm ? '⏰' : '🔔') + ' <b>' + esc(fmtSI(parseMins(a.time))) + '</b> ' + esc(a.title || '') +
+          (a.repeat === 'daily' ? ' <small>(දිනපතා)</small>' : '') +
+          ' <button type="button" class="calarm-del" data-action="delCalarm-' + esc(a.key) + '" aria-label="Delete alarm">✕</button>' +
+        '</span>'
+      ).join('') + '</div>'
+    : '';
   return '<div class="sleep-strip">' +
     '<div class="sleep-tile">' +
       '<span class="st-label">☀️ අද උදේ (' + days[dIdx] + ') නැගිටීම</span>' +
       '<span class="st-time">' + esc(info.todayWakeSI) + '</span>' +
-      '<span class="st-sub">' + todaySub + '</span>' +
+      '<span class="st-sub">' + todaySub + (info.ovrToday?.wake ? ' · 🤖 AI' : '') + '</span>' +
     '</div>' +
     '<div class="sleep-tile bed">' +
       '<span class="st-label">🌙 අද රෑ නිදාගන්න ඕනෙ වෙලාව</span>' +
       '<span class="st-time">' + esc(info.tonightBedSI) + '</span>' +
-      '<span class="st-sub">පැය ' + info.cfg.sleepHours + 'ක නින්දක් (හෙට වෙලාව අනුව)</span>' +
+      '<span class="st-sub">පැය ' + info.cfg.sleepHours + 'ක නින්දක් (හෙට වෙලාව අනුව)' + (info.ovrToday?.bed ? ' · 🤖 AI' : '') + '</span>' +
     '</div>' +
     '<div class="sleep-tile alarm">' +
       '<span class="st-label">⏰ හෙට උදේ (' + days[info.nextIdx] + ') Alarm</span>' +
       '<span class="st-time">' + esc(info.tomorrowWakeSI) + '</span>' +
-      '<span class="st-sub">' + tomorrowSub + '</span>' +
+      '<span class="st-sub">' + tomorrowSub + (info.ovrTomorrow?.wake ? ' · 🤖 AI' : '') + '</span>' +
     '</div>' +
-  '</div>';
+  '</div>' + ovrHtml + calarmHtml;
 }
 
 function renderGymBanner(dIdx) {
   if (!isGymEnabledProfile()) return '';
-  const g = getGymCfg();
-  if (!g.enabled) {
+  const g = getEffectiveGymCfg(dIdx, w);
+  const ovr = getDayOverride(dateISOFor(w, dIdx));
+  if (!g.enabled && !ovr?.gymOn) {
     return '<div class="gym-banner rest"><span>🏋️ Gym schedule දැනට off කරලා තියෙනවා.</span>' + btn('sleepGym', 'සක්‍රිය කරන්න', 'border') + '</div>';
+  }
+  if (ovr?.gymOff) {
+    return '<div class="gym-banner rest"><span>🤖 අද (' + esc(dateISOFor(w, dIdx)) + ') Gym නිවාඩු කරලා තියෙනවා (AI Override).</span>' + btn('clearOvr-' + dateISOFor(w, dIdx), '↺ සාමාන්‍ය පරිදි', 'border') + '</div>';
   }
   const startM = parseMins(g.start);
   const endM = startM + g.duration;
@@ -232,7 +318,7 @@ function renderGymBanner(dIdx) {
   const detailTxt = isTheek
     ? 'එක්කන් යාම + Workout + ගිහින් දැමීම: ' + hrs(g.duration)
     : 'ගමන + Workout: ' + hrs(g.duration);
-  if (g.days.includes(dIdx)) {
+  if (isGymDay(dIdx, w)) {
     return '<div class="gym-banner"><div><strong>🏋️ අද Gym දවසක්! ' + fmtSI(startM) + ' – ' + fmtSI(endM) + '</strong> <span class="sm" style="color:inherit">(' + detailTxt + ')</span><div class="sm" style="color:inherit">දවසම Fresh පිට පාඩම් පටන් ගමු!</div></div>' + btn('sleepGym', 'වෙනස් කරන්න', 'border') + '</div>';
   }
   return '<div class="gym-banner rest"><span>🏋️ අද Gym Rest දවසක් (Gym දවස්: ' + esc(dayList) + ' · ' + fmtSI(startM) + ')</span>' + btn('sleepGym', 'වෙනස් කරන්න', 'border') + '</div>';
@@ -250,18 +336,40 @@ function mkBlk(id, period, startM, endM, task, kind, ramp) {
   return { id, period, startM, endM: endM != null ? endM : startM + 30, time: timeTxt, task, kind, ramp };
 }
 
+function applyDayOverrideBlocks(baseBlocks, weekIdx, dIdx, info, gymOn, g) {
+  const ovr = getDayOverride(dateISOFor(weekIdx, dIdx));
+  if (!ovr || !Array.isArray(ovr.extraTasks) || !ovr.extraTasks.length) return baseBlocks;
+  const aiBlks = ovr.extraTasks.map((t, i) => {
+    const sM = /^\d{2}:\d{2}$/.test(t.start || '') ? parseMins(t.start) : 840 + i * 75;
+    const eM = /^\d{2}:\d{2}$/.test(t.end || '') ? parseMins(t.end) : sM + 60;
+    const per = ['morning', 'afternoon', 'night'].includes(t.period)
+      ? t.period
+      : (sM < 720 ? 'morning' : sM < 1140 ? 'afternoon' : 'night');
+    return mkBlk('ai_' + (i + 1), per, sM, eM > sM ? eM : eM + 1440, '🤖 ' + String(t.task || 'Catch-up'), t.kind || 'review');
+  });
+  let merged;
+  if (ovr.replaceBlocks) {
+    const keepRoutine = baseBlocks.filter(b => b.kind === 'routine' || b.kind === 'sleep' || (gymOn && b.kind === 'gym'));
+    merged = [...keepRoutine, ...aiBlks];
+  } else {
+    merged = [...baseBlocks, ...aiBlks];
+  }
+  return merged.sort((a, b) => a.startM - b.startM);
+}
+
 function buildDayBlocks(weekIdx, dIdx) {
-  const info = getWakeBedInfo(dIdx);
-  const tType = getEffectiveDayType(dIdx);
-  const gymOn = isGymDay(dIdx);
-  const g = getGymCfg();
+  const info = getWakeBedInfo(dIdx, weekIdx);
+  const tType = getEffectiveDayType(dIdx, weekIdx);
+  const gymOn = isGymDay(dIdx, weekIdx);
+  const g = getEffectiveGymCfg(dIdx, weekIdx);
   const studyStart = info.todayWakeMins + info.cfg.prepMins; // e.g., 06:15 on normal days
   const bedRel = info.tonightBedRel; // 1410 (23:30) or 1440 (00:00) for 6h sleep
   const nightEnd = Math.max(1320, bedRel - 15); // 23:15 (Mon/Thu) or 23:45 (others)
+  let baseBlocks;
 
   if (tType === 'C') {
     // Tuesday: 06:00-20:00 classes + post-class review until 23:45 -> 00:00 sleep
-    return [
+    baseBlocks = [
       mkBlk('c1', 'morning', info.todayWakeMins, 360, 'නැගිටීම, මුහුණ සෝදා ඇඳගැනීම (වි. ' + info.cfg.prepMins + ') – 6:00 පිටත්වීම', 'routine'),
       mkBlk('c2', 'morning', 360, 720, '🧪 Chemistry Class (උදේ වාරය)', 'class'),
       mkBlk('c3', 'afternoon', 720, 1200, '📐 Combined Maths Class (හවස/රෑ වාරය – 8:00 PM දක්වා)', 'class'),
@@ -270,10 +378,9 @@ function buildDayBlocks(weekIdx, dIdx) {
       mkBlk('c6', 'night', 1340, nightEnd, '📐 Combined Maths අද class ගණන් 2–3ක් තනියම නැවත හදන්න', 'maths'),
       mkBlk('c7', 'night', bedRel, null, '🌙 නිදාගන්න! (' + info.tonightBedSI + ' · හෙට උදේ ' + info.tomorrowWakeSI + ' alarm)', 'sleep')
     ];
-  }
-  if (tType === 'D') {
+  } else if (tType === 'D') {
     // Friday: 06:00-14:00 Physics class, home ~17:00, review + Combined recording Part 1 -> 00:00 sleep
-    return [
+    baseBlocks = [
       mkBlk('d1', 'morning', info.todayWakeMins, 360, 'නැගිටීම, ලෑස්ති වීම (වි. ' + info.cfg.prepMins + ') – 6:00 පිටත්වීම', 'routine'),
       mkBlk('d2', 'morning', 360, 720, '⚛️ Physics Class (උදේ වාරය)', 'class'),
       mkBlk('d3', 'afternoon', 720, 840, '⚛️ Physics Class (2:00 PM දක්වා – Combined class recording සෙනසුරාදා)', 'class'),
@@ -285,9 +392,8 @@ function buildDayBlocks(weekIdx, dIdx) {
       mkBlk('d9', 'night', 1330, nightEnd, '📐 Maths Part A + 🧪 Chem calc drill 3 + Error log', 'review'),
       mkBlk('d10', 'night', bedRel, null, '🌙 නිදාගන්න! (' + info.tonightBedSI + ' · හෙට උදේ ' + info.tomorrowWakeSI + ' alarm)', 'sleep')
     ];
-  }
-  if (tType === 'B_EARLY' || tType === 'B_AM') {
-    return [
+  } else if (tType === 'B_EARLY' || tType === 'B_AM') {
+    baseBlocks = [
       mkBlk('ba1', 'morning', info.todayWakeMins, studyStart, 'නැගිටීම, මුහුණ සෝදා ඇඳගැනීම (වි. ' + info.cfg.prepMins + ')', 'routine'),
       mkBlk('ba2', 'morning', studyStart, 720, '🏫 Class / Paper Class (උදේ පැය 3–5)', 'class'),
       mkBlk('ba3', 'afternoon', 720, 810, 'කෑම + විවේකය', 'break'),
@@ -298,10 +404,9 @@ function buildDayBlocks(weekIdx, dIdx) {
       mkBlk('ba8', 'night', 1275, nightEnd, '🌙 Night Deep Focus: Maths Part A + MCQ + Error log', 'maths'),
       mkBlk('ba9', 'night', bedRel, null, '🌙 නිදාගන්න! (' + info.tonightBedSI + ' · හෙට උදේ ' + info.tomorrowWakeSI + ' alarm)', 'sleep')
     ];
-  }
-  if (tType === 'B_PM') {
+  } else if (tType === 'B_PM') {
     const gStart = parseMins(g.start), gEnd = gStart + g.duration;
-    return [
+    baseBlocks = [
       mkBlk('bp1', 'morning', info.todayWakeMins, studyStart, 'නැගිටීම, ලෑස්ති වීම', 'routine'),
       mkBlk('bp2', 'morning', studyStart, gymOn ? gStart : 540, '📐 Combined Maths (උදේ පාඩම)', 'maths'),
       ...(gymOn ? [mkBlk('gym', 'morning', gStart, gEnd, '🏋️ Gym (යන්න එන්න + Workout ' + hrs(g.duration) + ')', 'gym')] : []),
@@ -313,9 +418,8 @@ function buildDayBlocks(weekIdx, dIdx) {
       mkBlk('bp8', 'night', 1300, nightEnd, '🌙 Night Revision: Maths / Error log / Flashcards', 'maths'),
       mkBlk('bp9', 'night', bedRel, null, '🌙 නිදාගන්න! (' + info.tonightBedSI + ' · හෙට උදේ ' + info.tomorrowWakeSI + ' alarm)', 'sleep')
     ];
-  }
-  if (tType === 'SUN') {
-    return [
+  } else if (tType === 'SUN') {
+    baseBlocks = [
       mkBlk('s1', 'morning', info.todayWakeMins, studyStart, 'නැගිටීම, ලෑස්ති වීම + උදේ කෑම', 'routine'),
       mkBlk('s2', 'morning', studyStart, 510, '📐 සැහැල්ලු Warm-up: Formula පොත + Error log', 'review'),
       mkBlk('s3', 'morning', 510, 690, '📝 Weekly Test (Phase 3+: class එකේ නොලියන Combined කොටස – Pure/Applied)', 'maths'),
@@ -326,10 +430,7 @@ function buildDayBlocks(weekIdx, dIdx) {
       mkBlk('s8', 'night', 1285, nightEnd, '🌙 Spaced Repetition (1-3-7-21) + හෙට උදේ පොත් ලෑස්ති', 'review'),
       mkBlk('s9', 'night', bedRel, null, '🌙 නිදාගන්න! (' + info.tonightBedSI + ' · හෙට උදේ ' + info.tomorrowWakeSI + ' alarm)', 'sleep')
     ];
-  }
-
-  // Type A with Gym (supports BOTH 06:00 AM Fresh Gym FIRST and 08:00+ later Gym!)
-  if (gymOn) {
+  } else if (gymOn) {
     const gStart = parseMins(g.start);
     const gEnd = gStart + g.duration;
     const isTheek = session && session.id === 'theekshana';
@@ -343,7 +444,7 @@ function buildDayBlocks(weekIdx, dIdx) {
       const b1End = Math.max(afterGym + 120, 705); // 11:45 (Theekshana & Ashinsha)
       const b2Start = b1End + 10; // 11:55
       const b2End = b2Start + 110; // 13:45
-      return [
+      baseBlocks = [
         mkBlk('ga0', 'morning', info.todayWakeMins, gStart, 'නැගිටීම, මුහුණ සෝදා Gym ඇඳගැනීම (වි. ' + info.cfg.prepMins + ')', 'routine', [1, 2, 3]),
         mkBlk('gym', 'morning', gStart, gEnd, gymDesc, 'gym', [1, 2, 3]),
         mkBlk('ga2', 'morning', gEnd, afterGym, 'නාන්න + Post-workout / උදේ කෑම (දවසම Fresh!)', 'break', [1, 2, 3]),
@@ -358,44 +459,46 @@ function buildDayBlocks(weekIdx, dIdx) {
         mkBlk('ga10', 'night', 1310, nightEnd, '🌙 Night Deep Focus: Combined Maths Part A + Error log', 'maths', [2, 3]),
         mkBlk('ga11', 'night', bedRel, null, '🌙 නිදාගන්න! (' + info.tonightBedSI + ' · හෙට උදේ ' + info.tomorrowWakeSI + ' alarm)', 'sleep', [1, 2, 3])
       ];
+    } else {
+      // Later morning Gym fallback (if user customizes start > 07:00)
+      const afterGym = gEnd + 20;
+      baseBlocks = [
+        mkBlk('ga0', 'morning', info.todayWakeMins, studyStart, 'නැගිටීම, මුහුණ සෝදා වතුර වීදුරුවක් (වි. ' + info.cfg.prepMins + ')', 'routine', [1, 2, 3]),
+        mkBlk('ga1', 'morning', studyStart, gStart, '📐 Block 1: Combined Maths (උදේ පාඩම – Gym යන්න කලින්!)', 'maths', [1, 2, 3]),
+        mkBlk('gym', 'morning', gStart, gEnd, gymDesc, 'gym', [1, 2, 3]),
+        mkBlk('ga2', 'morning', gEnd, afterGym, 'නාන්න + Post-workout / උදේ කෑම', 'break', [1, 2, 3]),
+        mkBlk('ga3', 'morning', afterGym, afterGym + 120, '⚛️ Block 2: Physics (theory + ගණන්)', 'physics', [1, 2, 3]),
+        mkBlk('ga4', 'afternoon', 740, 795, 'දවල් කෑම + විවේකය', 'break', [1, 2, 3]),
+        mkBlk('ga5', 'afternoon', 795, 900, '📐 Block 3: Combined Maths (past paper ප්‍රශ්න)', 'maths', [2, 3]),
+        mkBlk('ga6', 'afternoon', 915, 1035, '🧪 Block 4: Chemistry', 'chemistry', [1, 2, 3]),
+        mkBlk('ga7', 'afternoon', 1050, 1140, '📝 Block 5: Class homework / tutes / recording', 'review', [3]),
+        mkBlk('ga8', 'night', 1140, 1185, 'රෑ කෑම + පවුලේ අය එක්ක / විවේකය', 'break', [1, 2, 3]),
+        mkBlk('ga9', 'night', 1185, 1275, '🧪 Block 6: MCQ (Phy 15 + Chem 15) + Chem calc drill 3', 'chemistry', [2, 3]),
+        mkBlk('ga10', 'night', 1285, nightEnd, '🌙 Night Deep Focus: Combined Maths Part A + Error log', 'maths', [2, 3]),
+        mkBlk('ga11', 'night', bedRel, null, '🌙 නිදාගන්න! (' + info.tonightBedSI + ' · හෙට උදේ ' + info.tomorrowWakeSI + ' alarm)', 'sleep', [1, 2, 3])
+      ];
     }
-
-    // Later morning Gym fallback (if user customizes start > 07:00)
-    const afterGym = gEnd + 20;
-    return [
-      mkBlk('ga0', 'morning', info.todayWakeMins, studyStart, 'නැගිටීම, මුහුණ සෝදා වතුර වීදුරුවක් (වි. ' + info.cfg.prepMins + ')', 'routine', [1, 2, 3]),
-      mkBlk('ga1', 'morning', studyStart, gStart, '📐 Block 1: Combined Maths (උදේ පාඩම – Gym යන්න කලින්!)', 'maths', [1, 2, 3]),
-      mkBlk('gym', 'morning', gStart, gEnd, gymDesc, 'gym', [1, 2, 3]),
-      mkBlk('ga2', 'morning', gEnd, afterGym, 'නාන්න + Post-workout / උදේ කෑම', 'break', [1, 2, 3]),
-      mkBlk('ga3', 'morning', afterGym, afterGym + 120, '⚛️ Block 2: Physics (theory + ගණන්)', 'physics', [1, 2, 3]),
-      mkBlk('ga4', 'afternoon', 740, 795, 'දවල් කෑම + විවේකය', 'break', [1, 2, 3]),
-      mkBlk('ga5', 'afternoon', 795, 900, '📐 Block 3: Combined Maths (past paper ප්‍රශ්න)', 'maths', [2, 3]),
-      mkBlk('ga6', 'afternoon', 915, 1035, '🧪 Block 4: Chemistry', 'chemistry', [1, 2, 3]),
-      mkBlk('ga7', 'afternoon', 1050, 1140, '📝 Block 5: Class homework / tutes / recording', 'review', [3]),
-      mkBlk('ga8', 'night', 1140, 1185, 'රෑ කෑම + පවුලේ අය එක්ක / විවේකය', 'break', [1, 2, 3]),
-      mkBlk('ga9', 'night', 1185, 1275, '🧪 Block 6: MCQ (Phy 15 + Chem 15) + Chem calc drill 3', 'chemistry', [2, 3]),
-      mkBlk('ga10', 'night', 1285, nightEnd, '🌙 Night Deep Focus: Combined Maths Part A + Error log', 'maths', [2, 3]),
-      mkBlk('ga11', 'night', bedRel, null, '🌙 නිදාගන්න! (' + info.tonightBedSI + ' · හෙට උදේ ' + info.tomorrowWakeSI + ' alarm)', 'sleep', [1, 2, 3])
+  } else {
+    // Standard Type A (6h sleep -> rich Night Focus block!)
+    const wedNote = dIdx === 2 ? ' (බදාදා: අඟහරුවාදා notes review 6:15–7:45)' : '';
+    baseBlocks = [
+      mkBlk('a0', 'morning', info.todayWakeMins, studyStart, 'නැගිටීම, මුහුණ සෝදා වතුර වීදුරුවක් (වි. ' + info.cfg.prepMins + ')', 'routine', [1, 2, 3]),
+      mkBlk('a1', 'morning', studyStart, 510, '📐 Block 1: Combined Maths (අලුත් / අමාරු පාඩම)' + wedNote, 'maths', [1, 2, 3]),
+      mkBlk('a2', 'morning', 510, 545, 'උදේ කෑම + විවේකය', 'break', [1, 2, 3]),
+      mkBlk('a3', 'morning', 545, 675, '⚛️ Block 2: Physics (theory + ගණන්)', 'physics', [1, 2, 3]),
+      mkBlk('a4', 'afternoon', 690, 795, '📐 Block 3: Combined Maths (past paper ප්‍රශ්න)', 'maths', [2, 3]),
+      mkBlk('a5', 'afternoon', 795, 855, 'දවල් කෑම + මිනිත්තු 20ක විවේකය', 'break', [1, 2, 3]),
+      mkBlk('a6', 'afternoon', 855, 990, '🧪 Block 4: Chemistry', 'chemistry', [1, 2, 3]),
+      mkBlk('a7', 'afternoon', 990, 1035, 'ව්‍යායාම / ඇවිදීම / විවේකය (phone ok)', 'break', [1, 2, 3]),
+      mkBlk('a8', 'afternoon', 1035, 1140, '📝 Block 5: Class homework / tutes / recording', 'review', [3]),
+      mkBlk('a9', 'night', 1140, 1185, 'රෑ කෑම + පවුලේ අය එක්ක', 'break', [1, 2, 3]),
+      mkBlk('a10', 'night', 1185, 1275, '🧪 Block 6: MCQ (Phy 15 + Chem 15) + Chem calc drill 3', 'chemistry', [2, 3]),
+      mkBlk('a11', 'night', 1285, nightEnd, '🌙 Night Deep Focus: Combined Maths Part A + Error log', 'maths', [2, 3]),
+      mkBlk('a12', 'night', bedRel, null, '🌙 නිදාගන්න! (' + info.tonightBedSI + ' · හෙට උදේ ' + info.tomorrowWakeSI + ' alarm)', 'sleep', [1, 2, 3])
     ];
   }
 
-  // Standard Type A (6h sleep -> rich Night Focus block!)
-  const wedNote = dIdx === 2 ? ' (බදාදා: අඟහරුවාදා notes review 6:15–7:45)' : '';
-  return [
-    mkBlk('a0', 'morning', info.todayWakeMins, studyStart, 'නැගිටීම, මුහුණ සෝදා වතුර වීදුරුවක් (වි. ' + info.cfg.prepMins + ')', 'routine', [1, 2, 3]),
-    mkBlk('a1', 'morning', studyStart, 510, '📐 Block 1: Combined Maths (අලුත් / අමාරු පාඩම)' + wedNote, 'maths', [1, 2, 3]),
-    mkBlk('a2', 'morning', 510, 545, 'උදේ කෑම + විවේකය', 'break', [1, 2, 3]),
-    mkBlk('a3', 'morning', 545, 675, '⚛️ Block 2: Physics (theory + ගණන්)', 'physics', [1, 2, 3]),
-    mkBlk('a4', 'afternoon', 690, 795, '📐 Block 3: Combined Maths (past paper ප්‍රශ්න)', 'maths', [2, 3]),
-    mkBlk('a5', 'afternoon', 795, 855, 'දවල් කෑම + මිනිත්තු 20ක විවේකය', 'break', [1, 2, 3]),
-    mkBlk('a6', 'afternoon', 855, 990, '🧪 Block 4: Chemistry', 'chemistry', [1, 2, 3]),
-    mkBlk('a7', 'afternoon', 990, 1035, 'ව්‍යායාම / ඇවිදීම / විවේකය (phone ok)', 'break', [1, 2, 3]),
-    mkBlk('a8', 'afternoon', 1035, 1140, '📝 Block 5: Class homework / tutes / recording', 'review', [3]),
-    mkBlk('a9', 'night', 1140, 1185, 'රෑ කෑම + පවුලේ අය එක්ක', 'break', [1, 2, 3]),
-    mkBlk('a10', 'night', 1185, 1275, '🧪 Block 6: MCQ (Phy 15 + Chem 15) + Chem calc drill 3', 'chemistry', [2, 3]),
-    mkBlk('a11', 'night', 1285, nightEnd, '🌙 Night Deep Focus: Combined Maths Part A + Error log', 'maths', [2, 3]),
-    mkBlk('a12', 'night', bedRel, null, '🌙 නිදාගන්න! (' + info.tonightBedSI + ' · හෙට උදේ ' + info.tomorrowWakeSI + ' alarm)', 'sleep', [1, 2, 3])
-  ];
+  return applyDayOverrideBlocks(baseBlocks, weekIdx, dIdx, info, gymOn, g);
 }
 
 function findActiveBlock(weekIdx, dIdx, nowMins) {
@@ -750,6 +853,33 @@ document.addEventListener('click', e => {
   if (a === 'theme') { put('mode', extra('mode') === 'dark' ? 'light' : 'dark'); save(); paintTools(); }
   if (a === 'migrate') migrate();
   if (a === 'sleepGym') sleepGymModal();
+  if (a === 'goAiReplan') {
+    location.hash = 'ai';
+    setTimeout(() => {
+      const inp = document.getElementById('ai-input');
+      if (inp && !inp.value.trim()) {
+        inp.value = 'අද (' + dateISOFor(w, day) + ') දවස මිස් වුණා. වැඩ ටික මේ සතියේ ඉතුරු දවස් වලට බෙදලා දාන්න.';
+        inp.focus();
+      }
+    }, 120);
+    return;
+  }
+  if (a === 'clearOvr') {
+    const iso = tap.dataset.action.slice('clearOvr-'.length);
+    if (confirm(iso + ' දවසේ AI විශේෂ සැලැස්ම ඉවත් කරලා සාමාන්‍ය කාලසටහනට reset කරන්නද?')) {
+      delete db.extra['day_ovr_' + iso];
+      save(); render(); toast('සාමාන්‍ය කාලසටහනට reset කළා.');
+    }
+    return;
+  }
+  if (a === 'delCalarm') {
+    const key = tap.dataset.action.slice('delCalarm-'.length);
+    if (key.startsWith('calarm_') && confirm('මෙම custom alarm/notification එක මකන්නද?')) {
+      delete db.extra[key];
+      save(); render(); toast('Alarm එක ඉවත් කළා.');
+    }
+    return;
+  }
   if (a === 'resetSched') { delete db.extra.week_sched; save(); render(); toast('Default කාලසටහනට reset කළා.'); }
   if (a === 'ramp') { put('ramp_stage', b); save(); render(); }
   if (a === 'tool') { activeTool = b; subjectFilter = 'all'; flipped = false; position = 0; if (route !== 'tools') location.hash = 'tools'; else render(); }

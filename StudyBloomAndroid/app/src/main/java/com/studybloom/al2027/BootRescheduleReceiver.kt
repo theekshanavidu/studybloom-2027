@@ -13,6 +13,8 @@ class BootRescheduleReceiver : BroadcastReceiver() {
             Intent.ACTION_TIME_CHANGED,
             Intent.ACTION_TIMEZONE_CHANGED -> {
                 AlarmScheduler.rescheduleAll(context)
+                FirestoreSyncManager.schedulePeriodicBackgroundSync(context)
+                FirestoreSyncManager.syncNowAsync(context)
             }
         }
     }

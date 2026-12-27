@@ -73,38 +73,63 @@ object ScheduleEngine {
         return if (m == 0) "${h}h" else "${h}h ${m}m"
     }
 
-    private fun isGymDay(state: ScheduleState, dIdx: Int): Boolean =
-        state.gymCfg.enabled && state.gymCfg.days.contains(dIdx)
+    private fun isGymDay(state: ScheduleState, dIdx: Int, ovr: DayOverride? = null): Boolean {
+        if (ovr?.gymOff == true) return false
+        if (ovr?.gymOn == true) return true
+        return state.gymCfg.enabled && state.gymCfg.days.contains(dIdx)
+    }
 
-    private fun isEarlyClassDay(state: ScheduleState, dIdx: Int): Boolean {
+    private fun effectiveGym(state: ScheduleState, ovr: DayOverride? = null): GymConfig {
+        if (ovr == null) return state.gymCfg
+        val st = ovr.gymStart.takeIf { Regex("^\\d{2}:\\d{2}$").matches(it) } ?: state.gymCfg.start
+        val dur = if (ovr.gymDuration in 30..240) ovr.gymDuration else state.gymCfg.duration
+        return state.gymCfg.copy(start = st, duration = dur)
+    }
+
+    private fun isEarlyClassDay(state: ScheduleState, dIdx: Int, ovr: DayOverride? = null): Boolean {
+        if (ovr != null && ovr.dayType.isNotEmpty()) {
+            return ovr.dayType == "C" || ovr.dayType == "D" || ovr.dayType == "B_EARLY"
+        }
         val s = state.weekSched[dIdx] ?: return false
         return s.earlyClass || s.type == "C" || s.type == "D" || s.type == "B_EARLY"
     }
 
-    private fun wakeFlags(state: ScheduleState, dIdx: Int): WakeFlags {
-        val ec = isEarlyClassDay(state, dIdx)
-        val eg = isGymDay(state, dIdx) && parseMins(state.gymCfg.start) <= 390
+    private fun wakeFlags(state: ScheduleState, dIdx: Int, ovr: DayOverride? = null): WakeFlags {
+        val ec = isEarlyClassDay(state, dIdx, ovr)
+        val g = effectiveGym(state, ovr)
+        val eg = isGymDay(state, dIdx, ovr) && parseMins(g.start) <= 390
         return WakeFlags(ec, eg)
     }
 
-    private fun calcWakeBed(state: ScheduleState, dIdx: Int): WakeBed {
+    private fun calcWakeBed(
+        state: ScheduleState,
+        dIdx: Int,
+        ovrToday: DayOverride? = null,
+        ovrTomorrow: DayOverride? = null
+    ): WakeBed {
         val nextIdx = (dIdx + 1) % 7
-        val tf = wakeFlags(state, dIdx)
-        val nf = wakeFlags(state, nextIdx)
-        val gStart = parseMins(state.gymCfg.start)
+        val tf = wakeFlags(state, dIdx, ovrToday)
+        val nf = wakeFlags(state, nextIdx, ovrTomorrow)
+        val gToday = effectiveGym(state, ovrToday)
+        val gNext = effectiveGym(state, ovrTomorrow)
         val cWake = parseMins(state.sleepCfg.classWake)
         val nWake = parseMins(state.sleepCfg.normalWake)
 
-        fun calcWake(f: WakeFlags): Int = when {
-            f.earlyGym -> minOf(cWake, gStart - state.sleepCfg.prepMins)
+        fun calcWake(f: WakeFlags, g: GymConfig, ovr: DayOverride?): Int = when {
+            ovr != null && Regex("^\\d{2}:\\d{2}$").matches(ovr.wake) -> parseMins(ovr.wake)
+            f.earlyGym -> minOf(cWake, parseMins(g.start) - state.sleepCfg.prepMins)
             f.earlyClass -> cWake
             else -> nWake
         }
 
-        val todayWake = calcWake(tf)
-        val tomorrowWake = calcWake(nf)
+        val todayWake = calcWake(tf, gToday, ovrToday)
+        val tomorrowWake = calcWake(nf, gNext, ovrTomorrow)
         val sleepMins = (state.sleepCfg.sleepHours * 60).roundToInt()
-        val tonightBedMod = ((tomorrowWake - sleepMins) % 1440 + 1440) % 1440
+        val tonightBedMod = if (ovrToday != null && Regex("^\\d{2}:\\d{2}$").matches(ovrToday.bed)) {
+            parseMins(ovrToday.bed)
+        } else {
+            ((tomorrowWake - sleepMins) % 1440 + 1440) % 1440
+        }
         val tonightBedRel = if (tonightBedMod < 360) tonightBedMod + 1440 else tonightBedMod
         return WakeBed(
             todayFlags = tf,
@@ -118,10 +143,10 @@ object ScheduleEngine {
         )
     }
 
-    private fun buildDayBlocks(state: ScheduleState, dIdx: Int, wb: WakeBed): List<Block> {
-        val tType = state.weekSched[dIdx]?.type ?: "A"
-        val gymOn = isGymDay(state, dIdx)
-        val g = state.gymCfg
+    private fun buildDayBlocks(state: ScheduleState, dIdx: Int, wb: WakeBed, ovr: DayOverride? = null): List<Block> {
+        val tType = ovr?.dayType?.takeIf { it.isNotEmpty() } ?: (state.weekSched[dIdx]?.type ?: "A")
+        val gymOn = isGymDay(state, dIdx, ovr)
+        val g = effectiveGym(state, ovr)
         val gStart = parseMins(g.start)
         val gEnd = gStart + g.duration
         val studyStart = wb.todayWakeMins + state.sleepCfg.prepMins
@@ -261,12 +286,16 @@ object ScheduleEngine {
 
         for (dayOffset in 0..3) {
             val date = todayDate.plusDays(dayOffset.toLong())
+            val dateIso = date.toString()
+            val tomorrowIso = date.plusDays(1).toString()
+            val ovrToday = state.dayOverrides[dateIso]
+            val ovrTomorrow = state.dayOverrides[tomorrowIso]
             val dIdx = date.dayOfWeek.value - 1 // 0=Mon..6=Sun
             val rawDays = ChronoUnit.DAYS.between(PLAN_START, date)
             val isPreStartDay = rawDays < 0
             val weekIdx = if (isPreStartDay) 0 else (rawDays / 7).toInt().coerceIn(0, 30)
             val wp = state.weeks.getOrElse(weekIdx) { ScheduleState.DEFAULT_WEEKS[0] }
-            val wb = calcWakeBed(state, dIdx)
+            val wb = calcWakeBed(state, dIdx, ovrToday, ovrTomorrow)
             val dayLabel = when (dayOffset) {
                 0 -> "අද"
                 1 -> "හෙට"
@@ -313,6 +342,20 @@ object ScheduleEngine {
                 )
             }
 
+            // Custom Firebase AI Alarms & Notifications for this date
+            state.customAlarms.filter { it.enabled && (it.repeat == "daily" || it.date == dateIso) }.forEach { ca ->
+                val mins = parseMins(ca.time)
+                addEv(
+                    "custom_${ca.id}",
+                    mins,
+                    if (ca.isAlarm) NotificationChannels.CAT_WAKEUP else NotificationChannels.CAT_BLOCKS,
+                    (if (ca.isAlarm) "⏰ " else "🔔 ") + ca.title,
+                    ca.body,
+                    isAlarm = ca.isAlarm,
+                    navTarget = "week"
+                )
+            }
+
             // Pre-start Sunday (2026-12-27): only schedule tonight's bedtime & wind-down so W1 starts Mon 2026-12-28 5:30 AM!
             if (isPreStartDay) {
                 addEv(
@@ -333,13 +376,15 @@ object ScheduleEngine {
             }
 
             // 1. Auto Ringing Wake-Up Alarm
-            val gStart = parseMins(state.gymCfg.start)
+            val gEff = effectiveGym(state, ovrToday)
+            val gStart = parseMins(gEff.start)
             val wakeTitle = when {
                 wb.todayFlags.earlyGym -> "⏰ නැගිටින්න! අද උදේ ${fmtSI(gStart)} Gym දවසක් 💪"
                 wb.todayFlags.earlyClass -> "⏰ නැගිටින්න! අද උදේ 6:00 පන්ති දවසක් 🏫"
                 else -> "⏰ සුභ උදෑසනක් ${state.profileName}! නැගිටින්න ☀️"
             }
             val wakeBody = when {
+                ovrToday != null && ovrToday.reason.isNotEmpty() -> "🤖 AI සැලැස්ම: ${ovrToday.reason} · ${fmtSI(wb.todayWakeMins)} Alarm"
                 wb.todayFlags.earlyGym -> "මූණ හෝදලා Gym ඇඳගන්න (වි. ${state.sleepCfg.prepMins}). ${fmtSI(gStart)}ට Gym පිටත්වීම — දවසම Fresh!"
                 wb.todayFlags.earlyClass -> "මූණ හෝදලා ඇඳගන්න (වි. ${state.sleepCfg.prepMins}). උදේ 6:00ට පන්ති පිටත්වීම — tutes & වතුර බෝතලේ ගන්න."
                 else -> "වතුර වීදුරුවක් බීලා වි. ${state.sleepCfg.prepMins}න් ලෑස්ති වෙලා ${wp.id} පාඩම පටන් ගමු!"
@@ -349,9 +394,9 @@ object ScheduleEngine {
             // 2. Pre-Gym & Pre-Class Departure Reminders (10 mins before)
             if (wb.todayFlags.earlyGym && gStart >= 20) {
                 val gymTip = if (state.profile == "theekshana") {
-                    "වතුර බෝතලේ ගන්න. Ashinsha එක්කන් යන්නත් එක්ක (${fmtHrs(state.gymCfg.duration)}) Fresh Gym වාරය!"
+                    "වතුර බෝතලේ ගන්න. Ashinsha එක්කන් යන්නත් එක්ක (${fmtHrs(gEff.duration)}) Fresh Gym වාරය!"
                 } else {
-                    "වතුර බෝතලේ ගත්තද? (${fmtHrs(state.gymCfg.duration)}) Fresh Gym වාරයට සූදානම් වෙන්න!"
+                    "වතුර බෝතලේ ගත්තද? (${fmtHrs(gEff.duration)}) Fresh Gym වාරයට සූදානම් වෙන්න!"
                 }
                 addEv(
                     "pre_gym",
@@ -361,7 +406,7 @@ object ScheduleEngine {
                     gymTip
                 )
             }
-            if (isEarlyClassDay(state, dIdx)) {
+            if (isEarlyClassDay(state, dIdx, ovrToday)) {
                 addEv(
                     "pre_class",
                     350,
@@ -371,9 +416,19 @@ object ScheduleEngine {
                 )
             }
 
-            // 3. Every Study Block, Class & Break Notification
-            val blocks = buildDayBlocks(state, dIdx, wb).filter {
+            // 3. Every Study Block, Class & Break Notification (+ AI Date Override extraTasks)
+            val baseBlocks = buildDayBlocks(state, dIdx, wb, ovrToday).filter {
                 it.ramp == null || state.rampStage in it.ramp
+            }
+            val aiBlocks = ovrToday?.extraTasks?.mapIndexed { i, t ->
+                val sM = parseMins(t.start)
+                val eM = if (Regex("^\\d{2}:\\d{2}$").matches(t.end)) parseMins(t.end) else sM + 60
+                Block("ai_${i + 1}", sM, eM, "🤖 ${t.task}", t.kind.ifEmpty { "review" })
+            } ?: emptyList()
+            val blocks = if (ovrToday?.replaceBlocks == true && aiBlocks.isNotEmpty()) {
+                (baseBlocks.filter { it.kind == "routine" || it.kind == "sleep" || it.kind == "gym" } + aiBlocks).sortedBy { it.startM }
+            } else {
+                (baseBlocks + aiBlocks).sortedBy { it.startM }
             }
             blocks.forEachIndexed { idx, blk ->
                 if (blk.kind == "routine" || blk.kind == "sleep") return@forEachIndexed

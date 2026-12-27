@@ -20,20 +20,22 @@ const paths = {
   settings: 'M4 7h9m4 0h3m-16 10h3m4 0h9M13 7a2 2 0 1 0 4 0 2 2 0 0 0-4 0M7 17a2 2 0 1 0 4 0 2 2 0 0 0-4 0',
   edit: 'M5 14 17 2l5 5L10 19l-7 2zM14 5l5 5',
   star: 'M12 2q0 10 10 10-10 0-10 10 0-10-10-10Q12 12 12 2Z',
-  list: 'M9 6h12M9 12h12M9 18h12M2 5l2 2 2-3m-4 8 2 2 2-3m-4 7 2 2 2-3'
+  list: 'M9 6h12M9 12h12M9 18h12M2 5l2 2 2-3m-4 8 2 2 2-3m-4 7 2 2 2-3',
+  ai: 'M12 2l2.2 5.8L20 10l-5.8 2.2L12 18l-2.2-5.8L4 10l5.8-2.2zM19 16l1 2.5 2.5 1-2.5 1-1 2.5-1-2.5-2.5-1 2.5-1z'
 };
 function ic(k, size = 20) {
   return '<svg width="' + size + '" height="' + size + '" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + (k === 'p' ? '<circle cx="12" cy="12" r="1.2" fill="currentColor"/>' + [0, 60, 120].map(a => '<ellipse cx="12" cy="12" rx="10.5" ry="4" transform="rotate(' + a + ' 12 12)"/>').join('') : '<path d="' + paths[k] + '"/>') + '</svg>';
 }
 const nav = {
   week: 'සතියේ සැලැස්ම',
+  ai: 'AI Agent',
   miss: 'මිස් වුණු පන්ති',
   marks: 'පත්‍ර ලකුණු',
   tools: 'අධ්‍යයන මෙවලම්',
   guide: 'මාර්ගෝපදේශය',
   docs: 'PDF සහ පත්‍ර'
 };
-const navMobile = ['සැලැස්ම', 'පන්ති', 'ලකුණු', 'මෙවලම්', 'Guide', 'PDFs'];
+const navMobile = ['සැලැස්ම', 'AI', 'පන්ති', 'ලකුණු', 'මෙවලම්', 'Guide', 'PDFs'];
 const subjects = ['Combined Maths', 'Physics', 'Chemistry'], keys = ['m', 'p', 'c'], pad = x => String(x).padStart(2, '0');
 const days = ['සඳුදා', 'අඟහරුවාදා', 'බදාදා', 'බ්‍රහස්පතින්දා', 'සිකුරාදා', 'සෙනසුරාදා', 'ඉරිදා'];
 const daysShort = ['සඳු', 'අඟ', 'බදා', 'බ්‍රහස්', 'සිකු', 'සෙන', 'ඉරි'];
@@ -239,7 +241,7 @@ function renderWeek() {
   // Section 1: Day picker + Sleep (5h) & Alarm + Gym banner
   const sec1 = '<section class="card" id="sec-sleep">' +
     secHead('1', 'දවස, නින්ද (' + sleepCfg.sleepHours + 'h) & Alarm', days[day] + ' · ' + dayName(dt(w, day)),
-      btn('sleepGym', ic('settings', 15) + 'නින්ද' + (gymOn ? ' &amp; Gym' : '') + ' වෙනස් කරන්න', 'tinted')) +
+      '<div class="row">' + btn('goAiReplan', '🤖 AI Replan', 'border') + btn('sleepGym', ic('settings', 15) + 'නින්ද' + (gymOn ? ' &amp; Gym' : '') + ' වෙනස් කරන්න', 'tinted') + '</div>') +
     dayTabsHtml +
     renderSleepStrip(day) +
     renderGymBanner(day) +
@@ -422,7 +424,8 @@ function render() {
   let control = ['week', 'miss', 'marks', 'tools'].includes(route) ? weekNav() : '';
   $('#header').innerHTML = '<h1>' + nav[route] + '</h1><div class="controls">' + control + '</div>';
   $('#nav').innerHTML = Object.entries(nav).map(([k, v], i) => (i === 0 ? '<div class="kicker">A/L 2027</div>' : i === 4 ? '<div class="kicker">RESOURCES</div>' : '') + '<a href="#' + k + '" class="' + (route === k ? 'on' : '') + '" ' + (route === k ? 'aria-current="page"' : '') + '>' + ic(k, 21) + '<span class="hideSmall">' + v + '</span><span class="mobile">' + navMobile[i] + '</span></a>').join('');
-  page.innerHTML = ({ week: renderWeek, miss: missed, marks, tools: studyTools, guide, docs })[route]();
+  page.innerHTML = ({ week: renderWeek, ai: () => (typeof renderAiPage === 'function' ? renderAiPage() : ''), miss: missed, marks, tools: studyTools, guide, docs })[route]();
+  if (typeof syncAiFab === 'function') syncAiFab();
   tickSLClock();
 }
 

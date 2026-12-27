@@ -12,6 +12,10 @@ class ScheduleAlarmReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         NotificationChannels.ensureAll(context)
         when (intent.action) {
+            ACTION_FIRESTORE_SYNC -> {
+                FirestoreSyncManager.syncNowAsync(context)
+                FirestoreSyncManager.schedulePeriodicBackgroundSync(context)
+            }
             ACTION_DISMISS_ALARM -> {
                 context.stopService(Intent(context, AlarmRingService::class.java))
                 val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
@@ -73,6 +77,7 @@ class ScheduleAlarmReceiver : BroadcastReceiver() {
         const val ACTION_TRIGGER_EVENT = "com.studybloom.al2027.ACTION_TRIGGER_EVENT"
         const val ACTION_DISMISS_ALARM = "com.studybloom.al2027.ACTION_DISMISS_ALARM"
         const val ACTION_SNOOZE_ALARM = "com.studybloom.al2027.ACTION_SNOOZE_ALARM"
+        const val ACTION_FIRESTORE_SYNC = "com.studybloom.al2027.ACTION_FIRESTORE_SYNC"
 
         fun postSimpleNotification(
             context: Context,
