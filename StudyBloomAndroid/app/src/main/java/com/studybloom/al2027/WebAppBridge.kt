@@ -48,11 +48,8 @@ class WebAppBridge(
             try {
                 val url = URL(urlStr)
                 val host = (url.host ?: "").lowercase()
-                val allowed = url.protocol.equals("https", ignoreCase = true) && (
-                    host == "generativelanguage.googleapis.com" ||
-                        host.endsWith("-aiplatform.googleapis.com") ||
-                        host.endsWith(".hf.space")
-                    )
+                val allowed = url.protocol.equals("https", ignoreCase = true) &&
+                    host == "generativelanguage.googleapis.com"
                 if (!allowed) {
                     activity.deliverHttpResult(reqId, 403, """{"error":{"message":"Blocked host"}}""")
                     return@execute
@@ -90,6 +87,9 @@ class WebAppBridge(
 
     @JavascriptInterface
     fun getLastProfile(): String = prefs.activeProfile
+
+    @JavascriptInterface
+    fun getBuiltInGeminiKey(): String = BuildConfig.GEMINI_API_KEY
 
     @JavascriptInterface
     fun getAlarmStatusJson(): String = AlarmScheduler.buildStatusJson(activity.applicationContext)

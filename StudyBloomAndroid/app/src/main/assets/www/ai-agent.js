@@ -3,20 +3,33 @@
   const AI_CFG_KEY = 'studybloom_ai_cfg_v1';
   const AI_KB_KEY = 'studybloom_ai_kb_v1';
   const INTERACTIONS_URL = 'https://generativelanguage.googleapis.com/v1beta/interactions';
+  const BUILTIN_KEY_TOKEN = '__STUDYBLOOM_GEMINI_API_KEY__';
+
+  function getDefaultApiKey() {
+    try {
+      if (typeof window.AndroidBridge !== 'undefined' && typeof window.AndroidBridge.getBuiltInGeminiKey === 'function') {
+        const k = String(window.AndroidBridge.getBuiltInGeminiKey() || '').trim();
+        if (k) return k;
+      }
+    } catch { }
+    if (BUILTIN_KEY_TOKEN && !BUILTIN_KEY_TOKEN.startsWith('__')) return BUILTIN_KEY_TOKEN;
+    return '';
+  }
 
   const DEFAULT_AI_CFG = {
     apiKey: '',
     model: 'gemini-4-neon',
+    thinkingLevel: 'low', // 'minimal' | 'low' (fast default) | 'medium' | 'high'
     autoFallbackHydrogen: true,
-    thinkingLevel: 'high',
-    confirmBeforeChange: true, // Option (A): always preview & ask confirmation first
-    useCustomHfBackup: false,
-    customHfUrl: 'https://theekshanaviduranga-studybloom-ai.hf.space/v1/chat/completions'
+    confirmBeforeChange: true // Option (A): always preview & ask confirmation first
   };
 
   // In-memory chat session per profile
   const chatSessions = new Map();
+  let cachedFallbackModel = '';
   let aiBusy = false;
+  let aiBusyStartMs = 0;
+  let aiBusyTimer = null;
   let androidReqSeq = 1;
   const pendingHttp = new Map();
 
@@ -30,9 +43,11 @@
   function getAiCfg() {
     try {
       const raw = JSON.parse(localStorage.getItem(AI_CFG_KEY) || '{}');
-      return { ...DEFAULT_AI_CFG, ...(raw && typeof raw === 'object' ? raw : {}) };
+      const merged = { ...DEFAULT_AI_CFG, ...(raw && typeof raw === 'object' ? raw : {}) };
+      if (!String(merged.apiKey || '').trim()) merged.apiKey = getDefaultApiKey();
+      return merged;
     } catch {
-      return { ...DEFAULT_AI_CFG };
+      return { ...DEFAULT_AI_CFG, apiKey: getDefaultApiKey() };
     }
   }
   function saveAiCfg(cfg) {
@@ -360,21 +375,41 @@
   }
 
   function buildSystemInstruction() {
-    const snap = buildSnapshotObj();
+    const sl = getSLClock();
+    const sCfg = getSleepCfg();
+    const gCfg = getGymCfg();
+    const ow = PLAN.ourWeeks[topicWeek(sl.realW)] || PLAN.ourWeeks[0];
+    const ovrDates = Object.keys(db.extra).filter(k => k.startsWith('day_ovr_')).map(k => k.slice(8)).slice(0, 8);
+    const alarmCnt = Object.keys(db.extra).filter(k => k.startsWith('calarm_')).length;
+    const dueCnt = allReviews().filter(a => a.late).length;
+    const errCnt = entries('error').filter(x => !db.ticks[x.key]).length;
+    let aiMem = [];
+    try { aiMem = JSON.parse(extra('ai_mem', '[]')); } catch { aiMem = []; }
     const kb = getAiKb().trim();
+    const mini = {
+      profile: session?.id,
+      iso: sl.iso,
+      day: days[sl.realD],
+      time: sl.time24,
+      daysLeft: sl.daysLeft,
+      week: 'W' + (sl.realW + 1),
+      topics: { mp: ow.mp, ma: ow.ma, p: ow.p, c: ow.c },
+      sleep: `${sCfg.sleepHours}h (cls:${sCfg.classWake}, norm:${sCfg.normalWake}, prep:${sCfg.prepMins}m)`,
+      gym: gCfg.enabled ? `${gCfg.start} ${gCfg.duration}m days:${gCfg.days.join(',')}` : 'off',
+      overrides: ovrDates,
+      customAlarms: alarmCnt,
+      habits: `${habitCount(sl.clampedDayIndex)}/4`,
+      dueRev: dueCnt,
+      openErr: errCnt,
+      mem: aiMem.slice(-6).map(m => m.note)
+    };
     return [
-      'ඔයා "StudyBloom AI Agent" — ශ්‍රී ලංකාවේ 2027 A/L Maths අංශයේ (Combined Maths, Physics, Chemistry) සම්පූර්ණ බලතල සහිත පෞද්ගලික AI උපදේශකයා සහ කාලසටහන් පාලකයා.',
-      'දැනට සක්‍රිය Profile: ' + snap.profileName + ' (' + snap.profile + ').',
-      'Sri Lanka Time (UTC+05:30): ' + snap.sriLankaClock.dateStr + ' · ' + snap.sriLankaClock.timeStr + ' (ISO: ' + snap.sriLankaClock.iso + ', විභාගයට දින ' + snap.sriLankaClock.daysLeftToExam + ').',
-      'ස්ථිර නීති:',
-      '- නින්ද පැය 6යි (උදේ 6:00 Gym හෝ 6:00 පන්ති දවස්වල නැගිටීම 05:30, කලින් දවසේ රෑ 23:30 නින්ද; සාමාන්‍ය දවස්වල 06:00 නැගිටීම, රෑ 00:00 නින්ද).',
-      '- Gym: සඳු(0), බදා(2), සෙන(5) උදේ 06:00. Theekshana = 180 min (3h: Ashinsha එක්කන් යාම + workout + දැමීම). Ashinsha = 150 min (2.5h).',
-      '- Combined Maths #1 Priority! අඟහරුවාදා(1) උදේ 6–රෑ 8 Chem+Combined classes. සිකුරාදා(4) උදේ 6–2 Physics class (ගෙදර ~5).',
-      '- දවසක් මිස් වුණොත් replan_missed_work tool එක, එක දවසකට විතරක් වෙනස් කරන්න set_date_schedule_override, alarm/reminder දාන්න manage_custom_alarm භාවිතා කරන්න.',
-      '- ඔයා tool call එකක් යැව්වම, කාලසටහන / Alarm වෙනස්කමක් නම් App එකෙන් පරිශීලකයාට Preview Card එකක් පෙන්වලා "Confirm" එබුවාම විතරක් Firebase Firestore සහ Android Alarms update කරනවා. ඒ නිසා ඔයාගේ පිළිතුරේදී "මම වෙනස්කම සූදානම් කළා — පහළ Confirm ඔබලා Firebase & Alarms update කරන්න" කියලා සිංහලෙන් පැහැදිලිව කියන්න.',
-      '- හැමවිටම සරල, ධෛර්යමත්, පැහැදිලි සිංහලෙන් උත්තර දෙන්න. දින YYYY-MM-DD, වෙලාවල් 24h HH:MM format එකෙන් tool args වලට දෙන්න.',
-      'Live Firebase Snapshot: ' + JSON.stringify(snap),
-      kb ? ('Custom Knowledge Base:\n' + kb.slice(0, 6000)) : ''
+      'StudyBloom AI Agent (2027 A/L Maths, Sinhala, fast & concise).',
+      'Rules: 6h sleep (6AM gym/class -> 05:30 wake, 23:30 bed; normal -> 06:00 wake, 00:00 bed). Gym Mon(0)/Wed(2)/Sat(5) 06:00 (Theekshana 180m incl Ashinsha pickup/drop, Ashinsha 150m). Tue(1) 06-20 Chem+Maths class. Fri(4) 06-14 Physics class. Combined Maths #1 priority.',
+      'Use live summary below directly; do NOT call get_study_snapshot unless user asks for detailed weak topics/errors/alarms list.',
+      'For missed days use replan_missed_work; single-date edits use set_date_schedule_override; alarms/reminders use manage_custom_alarm. Dates YYYY-MM-DD, times 24h HH:MM. Reply briefly in Sinhala.',
+      'Live:' + JSON.stringify(mini),
+      kb ? ('KB:' + kb.slice(0, 2000)) : ''
     ].filter(Boolean).join('\n');
   }
 
@@ -659,17 +694,44 @@
     const headers = { 'Content-Type': 'application/json', 'x-goog-api-key': cfg.apiKey.trim() };
     let usedModel = payload.model;
     let res = await aiPostJson(INTERACTIONS_URL, headers, payload);
+
+    // If API rejects generation_config.thinking_level with 400, retry cleanly without it
+    if (res.status === 400 && payload.generation_config && /thinking_level|generation_config/i.test(res.text)) {
+      const stripped = { ...payload };
+      delete stripped.generation_config;
+      res = await aiPostJson(INTERACTIONS_URL, headers, stripped);
+    }
+
     if (res.status >= 400 && cfg.autoFallbackHydrogen && usedModel !== 'gemini-4-hydrogen' && [400, 403, 404, 429].includes(res.status)) {
       const fbPayload = { ...payload, model: 'gemini-4-hydrogen' };
       usedModel = 'gemini-4-hydrogen';
       res = await aiPostJson(INTERACTIONS_URL, headers, fbPayload);
+      if (res.status === 400 && fbPayload.generation_config && /thinking_level|generation_config/i.test(res.text)) {
+        delete fbPayload.generation_config;
+        res = await aiPostJson(INTERACTIONS_URL, headers, fbPayload);
+      }
+      if (res.status >= 200 && res.status < 300) cachedFallbackModel = 'gemini-4-hydrogen';
     }
+
     if (res.status < 200 || res.status >= 300) {
       let msg = res.text;
       try { msg = JSON.parse(res.text)?.error?.message || res.text; } catch { }
       throw new Error(`HTTP ${res.status}: ${String(msg).slice(0, 260)}`);
     }
     return { data: JSON.parse(res.text), usedModel };
+  }
+
+  function startBusyTicker() {
+    aiBusyStartMs = Date.now();
+    clearInterval(aiBusyTimer);
+    aiBusyTimer = setInterval(() => {
+      const el = document.getElementById('ai-typing-sec');
+      if (el) el.textContent = Math.max(1, Math.floor((Date.now() - aiBusyStartMs) / 1000)) + 's';
+    }, 500);
+  }
+  function stopBusyTicker() {
+    clearInterval(aiBusyTimer);
+    aiBusyTimer = null;
   }
 
   async function runAiTurn(userText) {
@@ -685,19 +747,22 @@
 
     cs.messages.push({ id: uid(), role: 'user', text: userText });
     aiBusy = true;
+    startBusyTicker();
     renderAiIfOpen();
 
     const stagedCalls = [];
     const stagedLines = [];
     let finalText = '';
-    let usedModel = cfg.model;
+    let usedModel = (cfg.model === 'gemini-4-neon' && cachedFallbackModel) ? cachedFallbackModel : cfg.model;
+    let completedPrevId = cs.prevInteractionId;
+    let brokeWithPendingTool = false;
 
     try {
       let prevId = cs.prevInteractionId;
       let nextInput = userText;
       const sys = buildSystemInstruction();
 
-      for (let hop = 0; hop < 6; hop++) {
+      for (let hop = 0; hop < 4; hop++) {
         const body = {
           model: usedModel,
           system_instruction: sys,
@@ -710,11 +775,14 @@
         const resp = await callInteractions(body, cfg);
         usedModel = resp.usedModel;
         const parsed = parseInteractionResponse(resp.data);
-        if (parsed.id) prevId = parsed.id;
         if (parsed.text) finalText = parsed.text;
 
-        if (!parsed.calls.length) break;
+        if (!parsed.calls.length) {
+          if (parsed.id) completedPrevId = parsed.id;
+          break;
+        }
 
+        const hasReadCalls = parsed.calls.some(c => READ_TOOLS.has(c.name));
         const funcResults = [];
         for (const call of parsed.calls) {
           if (READ_TOOLS.has(call.name)) {
@@ -735,25 +803,14 @@
             });
           } else if (MUTATION_TOOLS.has(call.name)) {
             const desc = describeMutation(call.name, call.args);
-            if (cfg.confirmBeforeChange) {
-              stagedCalls.push({ name: call.name, args: call.args });
-              stagedLines.push(...desc);
-              funcResults.push({
-                type: 'function_result',
-                name: call.name,
-                call_id: call.id,
-                result: [{ type: 'text', text: JSON.stringify({ ok: true, staged_for_user_confirmation: true, preview: desc }) }]
-              });
-            } else {
-              stagedCalls.push({ name: call.name, args: call.args });
-              stagedLines.push(...desc);
-              funcResults.push({
-                type: 'function_result',
-                name: call.name,
-                call_id: call.id,
-                result: [{ type: 'text', text: JSON.stringify({ ok: true, queued_auto_apply: true }) }]
-              });
-            }
+            stagedCalls.push({ name: call.name, args: call.args });
+            stagedLines.push(...desc);
+            funcResults.push({
+              type: 'function_result',
+              name: call.name,
+              call_id: call.id,
+              result: [{ type: 'text', text: JSON.stringify({ ok: true, staged: true }) }]
+            });
           } else {
             funcResults.push({
               type: 'function_result',
@@ -763,10 +820,18 @@
             });
           }
         }
+
+        // Fast single-hop exit: if only mutations/navigation were called, show Confirm Card immediately!
+        if (!hasReadCalls) {
+          brokeWithPendingTool = true;
+          break;
+        }
+        if (parsed.id) prevId = parsed.id;
         nextInput = funcResults;
       }
 
-      cs.prevInteractionId = prevId;
+      // Never save an interaction ID that still has an unanswered function_call
+      cs.prevInteractionId = brokeWithPendingTool ? '' : completedPrevId;
       let proposal = null;
       if (stagedCalls.length) {
         proposal = {
@@ -781,11 +846,13 @@
         }
       }
 
+      const elapsed = Math.max(1, Math.round((Date.now() - aiBusyStartMs) / 1000));
+      const modelTag = (usedModel === 'gemini-4-neon' ? '⚡ Neon' : '🚀 Hydrogen') + ' · ' + (cfg.thinkingLevel || 'low') + ' · ' + elapsed + 's';
       cs.messages.push({
         id: uid(),
         role: 'model',
-        text: finalText || (proposal ? 'මෙන්න ඔයා ඉල්ලපු වෙනස්කම්! පහළ Card එක පරීක්ෂා කරලා අනුමත කරන්න.' : 'සම්පූර්ණයි!'),
-        meta: usedModel === 'gemini-4-neon' ? '⚡ Gemini 4 Neon' : ('⚡ ' + usedModel + ' (Auto fallback)'),
+        text: finalText || (proposal ? (cfg.confirmBeforeChange ? 'වෙනස්කම සූදානම්! පහළ **Confirm** ඔබලා Firebase & Alarms update කරන්න.' : '✅ වෙනස්කම ස්වයංක්‍රීයව apply කළා!') : 'සම්පූර්ණයි!'),
+        meta: modelTag,
         proposal
       });
     } catch (err) {
@@ -797,6 +864,7 @@
       });
     } finally {
       aiBusy = false;
+      stopBusyTicker();
       renderAiIfOpen();
     }
   }
@@ -865,7 +933,8 @@
     const cfg = getAiCfg();
     const cs = chatFor(session.id);
     const hasKey = Boolean(cfg.apiKey.trim());
-    const modelLabel = cfg.model === 'gemini-4-neon' ? '⚡ Gemini 4 Neon' : '⚡ Gemini 4 Hydrogen';
+    const modelLabel = cfg.model === 'gemini-4-neon' ? '⚡ Neon' : '🚀 Hydrogen';
+    const speedLabel = cfg.thinkingLevel === 'minimal' ? 'Ultra Fast' : cfg.thinkingLevel === 'low' ? 'Fast' : cfg.thinkingLevel === 'medium' ? 'Balanced' : 'Deep';
 
     const setupBanner = hasKey ? '' :
       '<div class="ai-setup-banner"><div><strong>🔑 Gemini API Key එක තවම ඇතුළත් කරලා නැහැ</strong><div class="sm">ඔයාගේ key එක මේ උපාංගයේ (localStorage) විතරක් ආරක්ෂිතව සුරැකේ — Firebase හෝ GitHub එකට යවන්නේ නැහැ.</div></div>' +
@@ -876,7 +945,7 @@
         '<div class="ai-bubble">' + fmtMd(m.text) + (m.meta ? '<div class="ai-meta">' + esc(m.meta) + '</div>' : '') + '</div>' +
         (m.proposal ? renderProposalCard(m.proposal) : '') +
       '</div>'
-    ).join('') + (aiBusy ? '<div class="ai-msg model"><div class="ai-bubble typing">✨ Gemini 4 Neon හිතමින් &amp; Firebase data පරීක්ෂා කරමින්...</div></div>' : '');
+    ).join('') + (aiBusy ? '<div class="ai-msg model"><div class="ai-bubble typing">✨ පිළිතුර හදමින්... <span id="ai-typing-sec">' + Math.max(1, Math.floor((Date.now() - aiBusyStartMs) / 1000)) + 's</span></div></div>' : '');
 
     const quickPrompts = [
       '🤒 අද දවස මිස් වුණා — මේ සතියේ ඉතුරු දවස් වලට බෙදලා දාන්න',
@@ -889,7 +958,7 @@
     return '<div class="stack ai-shell">' +
       '<section class="card ai-top">' +
         '<div class="titlerow">' +
-          '<div class="row"><span class="pill">' + modelLabel + '</span>' +
+          '<div class="row"><button type="button" class="pill" data-ai-act="speed" title="1-tap වේගය මාරු කරන්න">' + modelLabel + ' · ' + speedLabel + ' ⇄</button>' +
           '<span class="pill ' + (cfg.confirmBeforeChange ? 'ok-pill' : '') + '">' + (cfg.confirmBeforeChange ? '🛡️ Confirm First (A)' : '⚡ Auto Apply + Undo (B)') + '</span></div>' +
           '<div class="row">' +
             '<button type="button" class="border" data-ai-act="kb">📚 Knowledge</button>' +
@@ -938,29 +1007,34 @@
 
   function openAiSettingsModal() {
     const cfg = getAiCfg();
+    const hasBuiltIn = Boolean(getDefaultApiKey());
     form('⚙️ StudyBloom AI Settings',
-      '<p class="tip">API Key එක මේ phone/browser එකේ විතරක් save වෙනවා — Firebase හෝ GitHub එකට යවන්නේ නැහැ.</p>' +
+      '<p class="tip">' + (hasBuiltIn ? 'Built-in Gemini API key එක (GitHub Secret / Android BuildConfig) සක්‍රියයි. අවශ්‍ය නම් මෙතනින් වෙන key එකක් override කරන්නත් පුළුවන්.' : 'API Key එක මේ device localStorage එකේ විතරක් ආරක්ෂිතව සුරැකේ.') + '</p>' +
       input('apiKey', 'Gemini API Key (x-goog-api-key)', cfg.apiKey, 'password', 'placeholder="AIza... හෝ AQ...."') +
       '<label class="field">ප්‍රධාන Model එක<select name="model">' +
         opts(cfg.model, [
-          ['gemini-4-neon', '⚡ Gemini 4 Neon (Recommended — Best Agent)'],
-          ['gemini-4-hydrogen', '🚀 Gemini 4 Hydrogen (Fast / Free Tier)']
+          ['gemini-4-neon', '⚡ Gemini 4 Neon (Smartest Agent)'],
+          ['gemini-4-hydrogen', '🚀 Gemini 4 Hydrogen (Fastest Replies)']
         ]) +
       '</select></label>' +
-      '<label class="field">Thinking Level<select name="thinkingLevel">' +
-        opts(cfg.thinkingLevel, [['high', 'High (හොඳම ගණනය)'], ['medium', 'Medium'], ['low', 'Low (වේගවත්)']]) +
+      '<label class="field">Reply වේගය (Thinking Level)<select name="thinkingLevel">' +
+        opts(cfg.thinkingLevel || 'low', [
+          ['minimal', '🚀 Ultra Fast (වැඩිම වේගය)'],
+          ['low', '⚡ Fast (Default — වේගවත් & නිවැරදි)'],
+          ['medium', 'Balanced (මධ්‍යම)'],
+          ['high', 'Deep (අමාරු Maths ගණන් වලට)']
+        ]) +
       '</select></label>' +
       tick('confirmBeforeChange', '🛡️ (A) කාලසටහන / Alarm වෙනස් කරද්දී මගෙන් Confirm අහන්න', cfg.confirmBeforeChange) +
-      tick('autoFallbackHydrogen', 'Neon quota/tier error ආවොත් auto Gemini 4 Hydrogen වලට මාරු වෙන්න', cfg.autoFallbackHydrogen) +
-      input('customHfUrl', 'Optional: Trained HF Space URL (Backup)', cfg.customHfUrl, 'url'),
+      tick('autoFallbackHydrogen', 'Neon quota/tier error ආවොත් auto Gemini 4 Hydrogen වලට මාරු වෙන්න', cfg.autoFallbackHydrogen),
       v => {
+        cachedFallbackModel = '';
         saveAiCfg({
-          apiKey: String(v.apiKey || '').trim(),
+          apiKey: String(v.apiKey || '').trim() || getDefaultApiKey(),
           model: v.model || 'gemini-4-neon',
-          thinkingLevel: v.thinkingLevel || 'high',
+          thinkingLevel: v.thinkingLevel || 'low',
           confirmBeforeChange: !!v.confirmBeforeChange,
-          autoFallbackHydrogen: !!v.autoFallbackHydrogen,
-          customHfUrl: String(v.customHfUrl || '').trim()
+          autoFallbackHydrogen: !!v.autoFallbackHydrogen
         });
         setTimeout(renderAiIfOpen, 50);
       }
@@ -999,6 +1073,18 @@
     if (!actBtn) return;
     const act = actBtn.dataset.aiAct;
     if (act === 'settings') return openAiSettingsModal();
+    if (act === 'speed') {
+      const cfg = getAiCfg();
+      cachedFallbackModel = '';
+      if (cfg.model === 'gemini-4-neon' && cfg.thinkingLevel === 'low') {
+        saveAiCfg({ ...cfg, model: 'gemini-4-hydrogen', thinkingLevel: 'minimal' });
+        toast('🚀 Ultra Fast Mode (Gemini 4 Hydrogen · minimal)');
+      } else {
+        saveAiCfg({ ...cfg, model: 'gemini-4-neon', thinkingLevel: 'low' });
+        toast('⚡ Fast Mode (Gemini 4 Neon · low)');
+      }
+      return renderAiIfOpen();
+    }
     if (act === 'kb') return openAiKbModal();
     if (act === 'clear') {
       if (confirm('Chat history එක clear කරන්නද? (Firebase දත්ත වලට හානියක් නෑ)')) {
