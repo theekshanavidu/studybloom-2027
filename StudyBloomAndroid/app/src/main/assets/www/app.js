@@ -41,6 +41,27 @@ const days = ['සඳුදා', 'අඟහරුවාදා', 'බදාදා
 const daysShort = ['සඳු', 'අඟ', 'බදා', 'බ්‍රහස්', 'සිකු', 'සෙන', 'ඉරි'];
 const months = ['ජනවාරි', 'පෙබරවාරි', 'මාර්තු', 'අප්‍රේල්', 'මැයි', 'ජූනි', 'ජූලි', 'අගෝස්තු', 'සැප්තැම්බර්', 'ඔක්තෝබර්', 'නොවැම්බර්', 'දෙසැම්බර්'];
 const start = Date.UTC(2026, 11, 28);
+const DEFAULT_PLAN_CFG = { startDate: '2026-12-28', examDate: '2027-08-01' };
+function parseIsoUtcMs(iso, fallbackMs) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(String(iso || ''))) return fallbackMs;
+  const [y, m, d] = iso.split('-').map(Number);
+  const ms = Date.UTC(y, m - 1, d);
+  return Number.isFinite(ms) ? ms : fallbackMs;
+}
+function getPlanCfg() {
+  try {
+    if (typeof db === 'undefined' || !db?.extra?.plan_cfg) return { ...DEFAULT_PLAN_CFG };
+    const x = JSON.parse(db.extra.plan_cfg);
+    return {
+      startDate: /^\d{4}-\d{2}-\d{2}$/.test(x?.startDate || '') ? x.startDate : DEFAULT_PLAN_CFG.startDate,
+      examDate: /^\d{4}-\d{2}-\d{2}$/.test(x?.examDate || '') ? x.examDate : DEFAULT_PLAN_CFG.examDate
+    };
+  } catch {
+    return { ...DEFAULT_PLAN_CFG };
+  }
+}
+const getPlanStartMs = () => parseIsoUtcMs(getPlanCfg().startDate, start);
+const getExamDateMs = () => parseIsoUtcMs(getPlanCfg().examDate, Date.UTC(2027, 7, 1));
 
 /* ==================== LIVE SRI LANKA TIME ENGINE (UTC+05:30) ==================== */
 function getSLClock() {
@@ -57,14 +78,14 @@ function getSLClock() {
   const period = hh === 0 ? 'රෑ' : hh < 4 ? 'පාන්දර' : hh < 12 ? 'උදේ' : hh < 16 ? 'දවල්' : hh < 19 ? 'හවස' : 'රෑ';
   const iso = y + '-' + pad(m + 1) + '-' + pad(d);
   const utcDayMidnight = Date.UTC(y, m, d);
-  const rawDiffDays = Math.floor((utcDayMidnight - start) / 86400000);
+  const rawDiffDays = Math.floor((utcDayMidnight - getPlanStartMs()) / 86400000);
   const preStart = rawDiffDays < 0;
   const postEnd = rawDiffDays > 216;
   const clampedDayIndex = Math.max(0, Math.min(216, rawDiffDays));
   const realW = Math.floor(clampedDayIndex / 7);
   const realD = clampedDayIndex % 7;
   const nowMins = hh * 60 + mm;
-  const daysLeft = Math.max(0, Math.ceil((Date.UTC(2027, 7, 1) - utcDayMidnight) / 86400000));
+  const daysLeft = Math.max(0, Math.ceil((getExamDateMs() - utcDayMidnight) / 86400000));
   return {
     y, m, d, jsDay, monDay, hh, mm, ss, iso,
     rawDiffDays, preStart, postEnd, clampedDayIndex, realW, realD, nowMins, daysLeft,
@@ -77,7 +98,7 @@ function getSLClock() {
 const initSL = getSLClock();
 const today = initSL.clampedDayIndex;
 const isPreStart = () => getSLClock().preStart;
-const dt = (wIdx, dIdx = 0) => new Date(start + (wIdx * 7 + dIdx) * 86400000);
+const dt = (wIdx, dIdx = 0) => new Date(getPlanStartMs() + (wIdx * 7 + dIdx) * 86400000);
 const dayName = d => months[d.getUTCMonth()] + ' ' + d.getUTCDate();
 const range = wIdx => dayName(dt(wIdx)) + ' - ' + (dt(wIdx).getUTCMonth() === dt(wIdx, 6).getUTCMonth() ? dt(wIdx, 6).getUTCDate() : dayName(dt(wIdx, 6)));
 
@@ -197,8 +218,9 @@ function renderWeek() {
   const sl = getSLClock();
   const tw = topicWeek(w);
   const t = PLAN.topics[tw];
-  const ow = PLAN.ourWeeks[tw] || PLAN.ourWeeks[0];
+  const ow = typeof getWeekPlan === 'function' ? getWeekPlan(w) : (PLAN.ourWeeks[tw] || PLAN.ourWeeks[0]);
   const ph = PLAN.phases[ow.phase] || PLAN.phases[1];
+  const goldenRules = typeof getGoldenRules === 'function' ? getGoldenRules() : PLAN.goldenRules;
   const r = recordings(), thisWeek = r.filter(a => a.week === w), complete = r.filter(x => x.finished).length, finished = thisWeek.filter(x => x.finished).length;
   const subChecks = ['mp', 'ma', 'p', 'c'].filter(col => getTopicCheck(w, col)).length;
   const dayChecks = Array.from({ length: 7 }, (_, i) => !!db.ticks[w + '-d' + i]).filter(Boolean).length;
@@ -311,7 +333,7 @@ function renderWeek() {
     '<section class="card"><h2>' + ic('edit') + 'සතියේ වැරදි සටහන</h2><p class="sub">' + esc(t[6]) + '</p>' +
     '<label class="field topgap">වැරදුණු ප්‍රශ්නය, හේතුව හා යළි කරන දිනය<textarea id="note" maxlength="3000" placeholder="උදා. Q4 • ඒකක මාරුව • දින 2කින් යළි කරන්න">' + esc(db.notes[w]) + '</textarea></label>' +
     btn('addError', ic('edit', 16) + 'වැරැද්දක් එකතු කරන්න', 'tinted topgap full') + '</section>' +
-    '<section class="card"><h2>✨ රන් නීති (මූලික 4)</h2><div class="rules-grid" style="grid-template-columns:1fr;margin-top:8px">' + PLAN.goldenRules.slice(0, 4).map(([h, tx], idx) => '<div class="rule-box"><b>' + (idx + 1) + '. ' + esc(h) + '</b><div class="sm">' + esc(tx) + '</div></div>').join('') + '</div><a class="button tinted full topgap" href="#guide">සියලු නීති &amp; උපාය මාර්ග</a></section>' +
+    '<section class="card"><h2>✨ රන් නීති (මූලික 4)</h2><div class="rules-grid" style="grid-template-columns:1fr;margin-top:8px">' + goldenRules.slice(0, 4).map(([h, tx], idx) => '<div class="rule-box"><b>' + (idx + 1) + '. ' + esc(h) + '</b><div class="sm">' + esc(tx) + '</div></div>').join('') + '</div><a class="button tinted full topgap" href="#guide">සියලු නීති &amp; උපාය මාර්ග</a></section>' +
     '</div></div>';
 }
 
@@ -393,11 +415,13 @@ function marks() {
 }
 
 function guide() {
-  const rulesCard = '<section class="card"><h2>✨ රන් නීති 8 (Golden Rules)</h2><div class="rules-grid topgap">' + PLAN.goldenRules.map(([h, tx], i) => '<div class="rule-box"><b>' + (i + 1) + '. ' + esc(h) + '</b><div class="sm">' + esc(tx) + '</div></div>').join('') + '</div></section>';
+  const gRules = typeof getGoldenRules === 'function' ? getGoldenRules() : PLAN.goldenRules;
+  const gStrats = typeof getStrategies === 'function' ? getStrategies() : PLAN.strategies;
+  const rulesCard = '<section class="card"><h2>✨ රන් නීති (' + gRules.length + ' Golden Rules)</h2><div class="rules-grid topgap">' + gRules.map(([h, tx], i) => '<div class="rule-box"><b>' + (i + 1) + '. ' + esc(h) + '</b><div class="sm">' + esc(tx) + '</div></div>').join('') + '</div></section>';
   const stratCard = '<details class="card" open><summary>🎯 විෂය අනුව උපාය මාර්ග (Combined Maths · Physics · Chemistry)</summary><div class="article">' +
-    '<h3>📐 Combined Maths (F → C/B)</h3><ul>' + PLAN.strategies.maths.map(x => '<li>' + esc(x) + '</li>').join('') + '</ul>' +
-    '<h3>⚛️ Physics (S → B/A)</h3><ul>' + PLAN.strategies.physics.map(x => '<li>' + esc(x) + '</li>').join('') + '</ul>' +
-    '<h3>🧪 Chemistry (S → B/A)</h3><ul>' + PLAN.strategies.chemistry.map(x => '<li>' + esc(x) + '</li>').join('') + '</ul>' +
+    '<h3>📐 Combined Maths (F → C/B)</h3><ul>' + gStrats.maths.map(x => '<li>' + esc(x) + '</li>').join('') + '</ul>' +
+    '<h3>⚛️ Physics (S → B/A)</h3><ul>' + gStrats.physics.map(x => '<li>' + esc(x) + '</li>').join('') + '</ul>' +
+    '<h3>🧪 Chemistry (S → B/A)</h3><ul>' + gStrats.chemistry.map(x => '<li>' + esc(x) + '</li>').join('') + '</ul>' +
     '</div></details>';
   const healthCard = '<details class="card"><summary>🌿 සෞඛ්‍යය, නින්ද (6h) &amp; මානසිකත්වය</summary><div class="article"><div class="rules-grid topgap">' + PLAN.healthRules.map(([h, tx]) => '<div class="rule-box"><b>' + esc(h) + '</b><div class="sm">' + esc(tx) + '</div></div>').join('') + '</div></div></details>';
   const catchCard = '<details class="card"><summary>🛟 පස්සට ගියොත් මොකද කරන්නේ?</summary><div class="article"><ul>' + PLAN.catchupRules.map(x => '<li>' + esc(x) + '</li>').join('') + '</ul></div></details>';

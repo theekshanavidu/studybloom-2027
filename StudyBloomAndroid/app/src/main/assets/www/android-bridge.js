@@ -9,7 +9,7 @@
     if (typeof session === 'undefined' || !session) return null;
     const sl = getSLClock();
     const weeks = Array.from({ length: 31 }, (_, i) => {
-      const ow = PLAN.ourWeeks[topicWeek(i)] || PLAN.ourWeeks[0];
+      const ow = typeof getWeekPlan === 'function' ? getWeekPlan(i) : (PLAN.ourWeeks[topicWeek(i)] || PLAN.ourWeeks[0]);
       return {
         id: ow.id || ('W' + (i + 1)),
         mp: ow.mp || '',

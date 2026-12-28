@@ -43,6 +43,14 @@ object ScheduleEngine {
         val tomorrowWakeSI: String
     )
 
+    private fun parseDateOr(iso: String, fallback: LocalDate): LocalDate {
+        return try {
+            if (Regex("^\\d{4}-\\d{2}-\\d{2}$").matches(iso)) LocalDate.parse(iso) else fallback
+        } catch (_: Exception) {
+            fallback
+        }
+    }
+
     fun parseMins(hhmm: String): Int {
         val parts = hhmm.split(":")
         if (parts.size != 2) return 360
@@ -160,6 +168,27 @@ object ScheduleEngine {
             "🏋️ Gym (Ashinsha එක්කන් යාම + Workout + ගිහින් දැමීම – ${fmtHrs(g.duration)})"
         } else {
             "🏋️ Gym (ගමන + Workout – ${fmtHrs(g.duration)})"
+        }
+
+        val tplKey = if (tType == "A" && gymOn) "A_GYM" else tType
+        val customTpl = state.dayTemplates[tplKey]
+        if (!customTpl.isNullOrEmpty()) {
+            val mapped = customTpl.mapIndexed { idx, tb ->
+                val sM = parseMins(tb.start)
+                val eRaw = if (Regex("^\\d{2}:\\d{2}$").matches(tb.end)) parseMins(tb.end) else null
+                val eM = if (eRaw != null) (if (eRaw <= sM) eRaw + 1440 else eRaw) else null
+                Block(
+                    id = tb.id.ifBlank { "tpl_${idx + 1}" },
+                    startM = sM,
+                    endM = eM,
+                    task = tb.task,
+                    kind = tb.kind.ifBlank { "review" }
+                )
+            }.toMutableList()
+            if (mapped.none { it.kind == "sleep" }) {
+                mapped.add(Block("tpl_sleep", bedRel, null, "🌙 නිදාගන්න! (${wb.tonightBedSI})", "sleep"))
+            }
+            return mapped.sortedBy { it.startM }
         }
 
         return when (tType) {
@@ -282,6 +311,8 @@ object ScheduleEngine {
     ): List<ScheduledEvent> {
         val nowMs = nowZdt.toInstant().toEpochMilli()
         val todayDate = nowZdt.toLocalDate()
+        val planStart = parseDateOr(state.startDate, PLAN_START)
+        val examDate = parseDateOr(state.examDate, EXAM_DATE)
         val out = mutableListOf<ScheduledEvent>()
 
         for (dayOffset in 0..3) {
@@ -291,7 +322,7 @@ object ScheduleEngine {
             val ovrToday = state.dayOverrides[dateIso]
             val ovrTomorrow = state.dayOverrides[tomorrowIso]
             val dIdx = date.dayOfWeek.value - 1 // 0=Mon..6=Sun
-            val rawDays = ChronoUnit.DAYS.between(PLAN_START, date)
+            val rawDays = ChronoUnit.DAYS.between(planStart, date)
             val isPreStartDay = rawDays < 0
             val weekIdx = if (isPreStartDay) 0 else (rawDays / 7).toInt().coerceIn(0, 30)
             val wp = state.weeks.getOrElse(weekIdx) { ScheduleState.DEFAULT_WEEKS[0] }
@@ -482,7 +513,7 @@ object ScheduleEngine {
 
             // 4. Evening Daily Habits, Spaced Repetition & Error Log Check-in
             val checkInMin = if (state.weekSched[dIdx]?.type == "C") 1250 else 1230 // 8:50 PM Tue, 8:30 PM others
-            val daysLeft = maxOf(0, ChronoUnit.DAYS.between(date, EXAM_DATE).toInt())
+            val daysLeft = maxOf(0, ChronoUnit.DAYS.between(date, examDate).toInt())
             addEv(
                 "evening_checkin",
                 checkInMin,

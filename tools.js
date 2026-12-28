@@ -37,6 +37,129 @@ let activeTool = 'cards', subjectFilter = 'all', tierFilter = 'all', roadPhaseFi
 let flipped = false, position = 0, focusClock = null;
 
 function topicWeek(i) { let n = Number(extra('swap' + i, i)); return Number.isInteger(n) && n >= 0 && n < 31 ? n : i; }
+/* ==================== 100% FIRESTORE DATABASE-DRIVEN PLAN GETTERS ==================== */
+function getWeekPlan(weekIdx) {
+  const i = Math.max(0, Math.min(30, Number(weekIdx) || 0));
+  const base = { ...(PLAN.ourWeeks[topicWeek(i)] || PLAN.ourWeeks[0]) };
+  const raw = typeof db !== 'undefined' && db?.extra ? db.extra['week_ovr_' + i] : '';
+  if (!raw) return base;
+  try {
+    const ov = JSON.parse(raw);
+    if (!ov || typeof ov !== 'object' || Array.isArray(ov)) return base;
+    for (const k of ['mp', 'ma', 'p', 'c', 'sp']) {
+      if (typeof ov[k] === 'string') base[k] = ov[k];
+    }
+    if (Number.isInteger(ov.phase) && ov.phase >= 0 && ov.phase <= 4) base.phase = ov.phase;
+    if (typeof ov.cp === 'boolean') base.cp = ov.cp;
+    if (typeof ov.hol === 'boolean') base.hol = ov.hol;
+    base._custom = true;
+    return base;
+  } catch {
+    return base;
+  }
+}
+const VALID_TPL_KEYS = ['A', 'A_GYM', 'B_EARLY', 'B_AM', 'B_PM', 'C', 'D', 'SUN'];
+const VALID_BLK_KINDS = ['routine', 'gym', 'class', 'maths', 'physics', 'chemistry', 'review', 'break', 'sleep'];
+function getDayTemplateOverride(tplKey) {
+  if (!VALID_TPL_KEYS.includes(tplKey)) return null;
+  const raw = typeof db !== 'undefined' && db?.extra ? db.extra['tpl_ovr_' + tplKey] : '';
+  if (!raw) return null;
+  try {
+    const arr = JSON.parse(raw);
+    if (!Array.isArray(arr) || !arr.length) return null;
+    const valid = arr.filter(b => b && typeof b === 'object' && /^\d{2}:\d{2}$/.test(b.start || '') && typeof b.task === 'string');
+    return valid.length ? valid : null;
+  } catch {
+    return null;
+  }
+}
+function getHabits() {
+  const raw = typeof db !== 'undefined' && db?.extra ? db.extra.custom_habits : '';
+  if (!raw) return HUB.habits;
+  try {
+    const arr = JSON.parse(raw);
+    if (!Array.isArray(arr)) return HUB.habits;
+    const clean = arr.map(s => String(s || '').trim()).filter(Boolean).slice(0, 6);
+    return clean.length ? clean : HUB.habits;
+  } catch {
+    return HUB.habits;
+  }
+}
+function getTopicMatrix() {
+  let list = HUB.topicMatrix.map(x => ({ ...x }));
+  const raw = typeof db !== 'undefined' && db?.extra ? db.extra.custom_topics : '';
+  if (!raw) return list;
+  try {
+    const delta = JSON.parse(raw);
+    if (!delta || typeof delta !== 'object' || Array.isArray(delta)) return list;
+    if (Array.isArray(delta.remove) && delta.remove.length) {
+      const remSet = new Set(delta.remove.map(String));
+      list = list.filter(t => !remSet.has(t.id));
+    }
+    if (delta.update && typeof delta.update === 'object' && !Array.isArray(delta.update)) {
+      list = list.map(t => {
+        const u = delta.update[t.id];
+        if (!u || typeof u !== 'object') return t;
+        return {
+          ...t,
+          tier: ['red', 'orange', 'green'].includes(u.tier) ? u.tier : t.tier,
+          title: typeof u.title === 'string' && u.title.trim() ? u.title.trim() : t.title
+        };
+      });
+    }
+    if (Array.isArray(delta.add)) {
+      const ids = new Set(list.map(t => t.id));
+      for (const a of delta.add) {
+        if (!a || typeof a !== 'object') continue;
+        const id = String(a.id || '').trim().replace(/[^a-z0-9_-]/gi, '').slice(0, 40);
+        const title = String(a.title || '').trim();
+        const subject = ['maths', 'physics', 'chemistry'].includes(a.subject) ? a.subject : 'maths';
+        const tier = ['red', 'orange', 'green'].includes(a.tier) ? a.tier : 'orange';
+        if (id && title && !ids.has(id)) {
+          ids.add(id);
+          list.push({ id, subject, tier, title });
+        }
+      }
+    }
+    return list;
+  } catch {
+    return list;
+  }
+}
+function getGoldenRules() {
+  const raw = typeof db !== 'undefined' && db?.extra ? db.extra.custom_rules : '';
+  if (!raw) return PLAN.goldenRules;
+  try {
+    const obj = JSON.parse(raw);
+    if (Array.isArray(obj?.goldenRules) && obj.goldenRules.length) {
+      const clean = obj.goldenRules
+        .filter(r => Array.isArray(r) && r.length >= 2 && String(r[0] || '').trim())
+        .map(r => [String(r[0]).trim(), String(r[1] || '').trim()]);
+      if (clean.length) return clean;
+    }
+  } catch { }
+  return PLAN.goldenRules;
+}
+function getStrategies() {
+  const base = {
+    maths: [...PLAN.strategies.maths],
+    physics: [...PLAN.strategies.physics],
+    chemistry: [...PLAN.strategies.chemistry]
+  };
+  const raw = typeof db !== 'undefined' && db?.extra ? db.extra.custom_rules : '';
+  if (!raw) return base;
+  try {
+    const obj = JSON.parse(raw);
+    if (obj?.strategies && typeof obj.strategies === 'object') {
+      for (const k of ['maths', 'physics', 'chemistry']) {
+        if (Array.isArray(obj.strategies[k]) && obj.strategies[k].length) {
+          base[k] = obj.strategies[k].map(s => String(s || '').trim()).filter(Boolean);
+        }
+      }
+    }
+  } catch { }
+  return base;
+}
 function resetTools() { activeTool = 'cards'; subjectFilter = 'all'; tierFilter = 'all'; roadPhaseFilter = 'all'; roadSearch = ''; flipped = false; position = 0; focusClock = null; document.documentElement.dataset.theme = 'light'; }
 function paintTools() {
   document.documentElement.dataset.theme = extra('mode') === 'dark' ? 'dark' : 'light';
@@ -367,7 +490,24 @@ function buildDayBlocks(weekIdx, dIdx) {
   const nightEnd = Math.max(1320, bedRel - 15); // 23:15 (Mon/Thu) or 23:45 (others)
   let baseBlocks;
 
-  if (tType === 'C') {
+  const tplKey = (tType === 'A' && gymOn) ? 'A_GYM' : tType;
+  const customTpl = getDayTemplateOverride(tplKey);
+  if (customTpl) {
+    baseBlocks = customTpl.map((tb, idx) => {
+      const sM = parseMins(tb.start);
+      const eRaw = /^\d{2}:\d{2}$/.test(tb.end || '') ? parseMins(tb.end) : null;
+      const eM = eRaw !== null ? (eRaw <= sM ? eRaw + 1440 : eRaw) : null;
+      const per = ['morning', 'afternoon', 'night'].includes(tb.period)
+        ? tb.period
+        : (sM < 720 ? 'morning' : sM < 1140 ? 'afternoon' : 'night');
+      const kind = VALID_BLK_KINDS.includes(tb.kind) ? tb.kind : 'review';
+      return mkBlk(String(tb.id || ('tpl_' + (idx + 1))), per, sM, eM, String(tb.task || 'Study block'), kind);
+    });
+    if (!baseBlocks.some(b => b.kind === 'sleep')) {
+      baseBlocks.push(mkBlk('tpl_sleep', 'night', bedRel, null, '🌙 නිදාගන්න! (' + info.tonightBedSI + ' · හෙට උදේ ' + info.tomorrowWakeSI + ' alarm)', 'sleep'));
+    }
+    baseBlocks.sort((a, b) => a.startM - b.startM);
+  } else if (tType === 'C') {
     // Tuesday: 06:00-20:00 classes + post-class review until 23:45 -> 00:00 sleep
     baseBlocks = [
       mkBlk('c1', 'morning', info.todayWakeMins, 360, 'නැගිටීම, මුහුණ සෝදා ඇඳගැනීම (වි. ' + info.cfg.prepMins + ') – 6:00 පිටත්වීම', 'routine'),
@@ -608,19 +748,21 @@ function migrate() {
   if (!confirm('කලින් මේ browser එකේ තිබුණු සටහන් ' + people[session.id] + ' profile එකට එකතු කරන්නද?')) return;
   try { const old = cleanState(JSON.parse(localStorage.getItem(KEY))); db = mergeStudy(emptyState(), db, old); save(); dialog.close(); render(); toast('පැරණි සටහන් එකතු කළා.'); } catch { toast('පැරණි දත්ත පරීක්ෂා කරන්න.'); }
 }
-function habitCount(i) { return HUB.habits.filter((_, k) => db.ticks['habit-' + i + '-' + k]).length; }
+function habitCount(i) { return getHabits().filter((_, k) => db.ticks['habit-' + i + '-' + k]).length; }
 function streak() {
   const sl = getSLClock();
   if (sl.preStart) return 0;
+  const target = getHabits().length;
   let n = 0, i = sl.clampedDayIndex;
-  if (habitCount(i) < 4) i--;
-  while (i >= 0 && habitCount(i) === 4) { n++; i--; }
+  if (habitCount(i) < target) i--;
+  while (i >= 0 && habitCount(i) === target) { n++; i--; }
   return n;
 }
 function dayExtras() {
   let i = w * 7 + day;
-  return '<div class="subline"><div class="titlerow"><h3>දවසේ පුරුදු ' + habitCount(i) + '/4</h3><span class="pill">' + streak() + ' day streak</span></div>' +
-    '<div class="habitgrid">' + HUB.habits.map((s, j) => '<label class="check">' + check('habit-' + i + '-' + j, s) + esc(s) + '</label>').join('') + '</div></div>';
+  const habits = getHabits();
+  return '<div class="subline"><div class="titlerow"><h3>දවසේ පුරුදු ' + habitCount(i) + '/' + habits.length + '</h3><span class="pill">' + streak() + ' day streak</span></div>' +
+    '<div class="habitgrid">' + habits.map((s, j) => '<label class="check">' + check('habit-' + i + '-' + j, s) + esc(s) + '</label>').join('') + '</div></div>';
 }
 function quickReview() {
   let due = allReviews().filter(a => a.late).length, open = entries('error').filter(x => !db.ticks[x.key]).length;
@@ -672,12 +814,20 @@ function scheduleTool() {
   const gymSummaryCard = gymOn ? '<section class="card"><div class="titlerow"><h2>🏋️ ' + esc(people[session.id]) + ' – උදේ Gym කාලසටහන</h2>' + btn('sleepGym', ic('settings', 16) + 'Gym වෙනස් කරන්න', 'primary') + '</div>' +
     '<p class="sub">' + (g.enabled ? 'සතියට දවස් ' + g.days.length + 'ක් (' + g.days.slice().sort().map(i => days[i]).join(', ') + ') · ' + fmtSI(parseMins(g.start)) + ' – ' + fmtSI(parseMins(g.start) + g.duration) + ' (' + hrs(g.duration) + '). දවසම Fresh පිට පාඩම් පටන් ගමු!' : 'Gym schedule දැනට off.') + '</p></section>' : '';
 
+  const customTpls = Object.keys(db.extra).filter(k => k.startsWith('tpl_ovr_'));
+  const customTplHtml = customTpls.length
+    ? '<section class="card"><div class="titlerow"><h3>☁️ Custom Base Templates (Firebase)</h3><small>AI / DB මඟින් වෙනස් කළ දවස් Templates</small></div><div class="calarm-chips">' +
+      customTpls.map(k => '<span class="calarm-chip">' + esc(k.slice(8)) + ' <button type="button" class="calarm-del" data-action="clearTpl-' + esc(k) + '" aria-label="Reset template">↺</button></span>').join('') +
+      '</div></section>'
+    : '';
+
   return '<section class="card"><div class="titlerow"><h2>📅 සතියේ නම්‍යශීලී කාලසටහන</h2>' +
     '<div class="row">' + btn('sleepGym', ic('settings', 16) + 'නින්ද' + (gymOn ? ' &amp; Gym' : ''), 'tinted') + btn('resetSched', '↺ Default', 'border') + '</div></div>' +
     '<p class="sub">Rapid Revision හෝ පෙබරවාරි Paper Class දවස් දැනගත්තාම ඒ දවස Type B / C කරන්න. 6AM box එක tick කළොත් ඒ දවසට උදේ ' + esc(cfg.classWake) + ' නැගිටීම &amp; කලින් දවසේ රෑ නිදාගන්න වෙලාව ඉබේම හැදෙනවා!</p>' +
     '<div class="sumfocus"><div class="between"><span>සැලසුම් කළ self-study: <strong>' + totalHrs.toFixed(1) + 'h / wk</strong></span><span class="pill">ඉලක්කය: ~' + phaseTarget + 'h</span></div>' + meter(totalHrs, phaseTarget) +
     '<div class="tabs topgap">' + [1, 2, 3].map(r => btn('ramp-' + r, r === 1 ? 'W1 (~5h)' : r === 2 ? 'W2–W4 (~7h)' : 'W5+ (Full)', stage === r ? 'active' : '')).join('') + '</div></div>' +
     '<div class="sched-grid topgap">' + schedRows + '</div></section>' +
+    customTplHtml +
     gymSummaryCard +
     '<section class="card"><div class="titlerow"><h2>😴 නින්ද, අද රෑ නිදාගන්න වෙලාව &amp; හෙට Alarm (පැය ' + cfg.sleepHours + ')</h2>' + btn('sleepGym', 'වෙනස් කරන්න', 'border') + '</div>' +
     '<div class="table"><table><thead><tr><th>දවස</th><th>අද නැගිටීම</th><th>🌙 අද රෑ නිදාගැනීම</th><th>⏰ හෙට උදේ Alarm</th></tr></thead><tbody>' + sleepTable + '</tbody></table></div></section>' +
@@ -710,7 +860,7 @@ function cardEditor(k) {
 }
 
 function mastery() {
-  let items = HUB.topicMatrix.filter(a => (subjectFilter === 'all' || a.subject === mapIds[+subjectFilter]) && (tierFilter === 'all' || a.tier === tierFilter));
+  let items = getTopicMatrix().filter(a => (subjectFilter === 'all' || a.subject === mapIds[+subjectFilter]) && (tierFilter === 'all' || a.tier === tierFilter));
   let known = items.filter(a => extra('skill-' + a.id) === '2').length;
   const tierLabels = { red: '🔴 ගොඩක් අමාරුයි', orange: '🟠 අමාරුයි', green: '🟢 ලොකු ප්‍රශ්නයක් නෑ' };
   return '<section class="card"><div class="titlerow"><h2>පාඩම් අනුව ප්‍රගතිය (Self-Assessment)</h2><span class="pill">' + known + ' / ' + items.length + '</span></div>' +
@@ -766,7 +916,7 @@ function weeklyReview() {
 
 function roadmap() {
   const q = roadSearch.trim().toLowerCase();
-  const rows = PLAN.ourWeeks.map((ow, i) => ({ i, ow: PLAN.ourWeeks[topicWeek(i)] })).filter(({ ow }) => {
+  const rows = PLAN.ourWeeks.map((_, i) => ({ i, ow: getWeekPlan(i) })).filter(({ ow }) => {
     if (roadPhaseFilter !== 'all' && String(ow.phase) !== String(roadPhaseFilter)) return false;
     if (!q) return true;
     return (ow.id + ' ' + ow.mp + ' ' + ow.ma + ' ' + ow.p + ' ' + ow.c + ' ' + (ow.sp || '')).toLowerCase().includes(q);
@@ -777,12 +927,35 @@ function roadmap() {
       const doneCnt = ['mp', 'ma', 'p', 'c'].filter(col => getTopicCheck(i, col)).length;
       return '<div class="road ' + (w === i ? 'act ' : '') + (ow.cp ? 'cp ' : '') + (ow.hol ? 'hol' : '') + '">' +
         btn('jump-' + i, 'Week ' + pad(i + 1), 'border') +
-        '<div><strong>' + range(i) + ' · ' + esc(PLAN.phases[ow.phase].code) + (ow.cp ? ' · ✅ CHECKPOINT' : '') + (ow.hol ? ' · 🎉 අවුරුදු' : '') + '</strong>' +
+        '<div><strong>' + range(i) + ' · ' + esc((PLAN.phases[ow.phase] || PLAN.phases[1]).code) + (ow.cp ? ' · ✅ CHECKPOINT' : '') + (ow.hol ? ' · 🎉 අවුරුදු' : '') + (ow._custom ? ' · <span class="tier-badge tier-green">☁️ Custom</span>' : '') + '</strong>' +
         '<p><b>P:</b> ' + esc(ow.mp) + ' · <b>A:</b> ' + esc(ow.ma) + '<br><b>Phy:</b> ' + esc(ow.p) + ' · <b>Chem:</b> ' + esc(ow.c) + '</p></div>' +
-        '<small>' + doneCnt + ' / 4</small></div>';
+        '<div class="row" style="gap:6px"><small>' + doneCnt + ' / 4</small>' + btn('editWeek-' + i, '✏️', 'border', 'Edit Week ' + (i + 1)) + '</div></div>';
     }).join('') || '<p class="empty">ගැලපෙන සතියක් නැහැ.</p>') + '</div></section>' +
     '<section class="card"><h2>Phase 3 (W23 – W28): Paper Classes + ගෙදර Papers</h2><div class="table"><table><thead><tr><th>වැඩේ</th><th>කවදාද</th><th>කාලය</th></tr></thead><tbody>' +
     PLAN.phase3Grid.map(r => '<tr>' + r.map(c => '<td>' + esc(c) + '</td>').join('') + '</tr>').join('') + '</tbody></table></div></section>';
+}
+
+function editWeekModal(weekIdx) {
+  const i = Math.max(0, Math.min(30, Number(weekIdx) || 0));
+  const ow = getWeekPlan(i);
+  const hasCustom = !!db.extra['week_ovr_' + i];
+  form('✏️ Week ' + pad(i + 1) + ' පාඩම් වෙනස් කරන්න (' + range(i) + ')',
+    '<p class="sub">මෙම වෙනස්කම් Firebase Firestore එකේ සුරැකෙන අතර Android Alarms වලටත් ඉබේම sync වෙනවා.</p>' +
+    input('mp', 'Pure Maths (Paper I)', ow.mp, 'text', 'required maxlength="220"') +
+    input('ma', 'Applied Maths (Paper II)', ow.ma, 'text', 'required maxlength="220"') +
+    input('p', 'Physics', ow.p, 'text', 'required maxlength="220"') +
+    input('c', 'Chemistry', ow.c, 'text', 'required maxlength="220"') +
+    input('sp', 'විශේෂ සටහන (Optional)', ow.sp || '', 'text', 'maxlength="220"') +
+    (hasCustom ? btn('resetWeek-' + i, '↺ Default පාඩම් වලට Reset කරන්න', 'border') : ''),
+    v => {
+      put('week_ovr_' + i, JSON.stringify({
+        mp: String(v.mp || '').trim(),
+        ma: String(v.ma || '').trim(),
+        p: String(v.p || '').trim(),
+        c: String(v.c || '').trim(),
+        sp: String(v.sp || '').trim()
+      }));
+    });
 }
 
 function swapTopics() {
@@ -897,6 +1070,23 @@ document.addEventListener('click', e => {
     delete db.extra[b]; delete db.ticks[b]; delete db.ticks['learn-' + b]; offsets.forEach((_, i) => delete db.ticks[b + '-' + i]); flipped = false; position = 0; save(); render();
   }
   if (a === 'jump') { w = +b; day = 0; location.hash = 'week'; }
+  if (a === 'editWeek') { editWeekModal(+b); return; }
+  if (a === 'resetWeek') {
+    const idx = +b;
+    if (confirm('Week ' + (idx + 1) + ' default පාඩම් වලට reset කරන්නද?')) {
+      delete db.extra['week_ovr_' + idx];
+      dialog.close(); save(); render(); toast('Week ' + (idx + 1) + ' default පාඩම් වලට reset කළා.');
+    }
+    return;
+  }
+  if (a === 'clearTpl') {
+    const key = tap.dataset.action.slice('clearTpl-'.length);
+    if (key.startsWith('tpl_ovr_') && confirm(key.slice(8) + ' template එක default වලට reset කරන්නද?')) {
+      delete db.extra[key];
+      save(); render(); toast('Template එක default වලට reset කළා.');
+    }
+    return;
+  }
   if (a === 'swap') swapTopics();
   if (a === 'resetSwap') { for (let i = 0; i < 31; i++) delete db.extra['swap' + i]; save(); render(); toast('Default සති පිළිවෙල restore කළා.'); }
   clockAction(a, b);

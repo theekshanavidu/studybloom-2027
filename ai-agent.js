@@ -114,6 +114,9 @@
     'update_sleep_and_gym_config',
     'update_weekly_day_schedule',
     'swap_or_customize_week_topics',
+    'edit_week_plan',
+    'edit_day_template',
+    'edit_plan_settings',
     'manage_custom_alarm',
     'update_study_records',
     'manage_study_items'
@@ -261,6 +264,121 @@
     },
     {
       type: 'function',
+      name: 'edit_week_plan',
+      description: 'Directly rewrite/customize the syllabus topics (Pure, Applied, Physics, Chemistry, special note) for any week(s) 1..31 in Firebase Firestore (week_ovr_0..30). Supports single week or batch weeks array.',
+      parameters: {
+        type: 'object',
+        properties: {
+          weekNumber: { type: 'integer', description: '1..31' },
+          mp: { type: 'string', description: 'Pure Maths topic text' },
+          ma: { type: 'string', description: 'Applied Maths topic text' },
+          p: { type: 'string', description: 'Physics topic text' },
+          c: { type: 'string', description: 'Chemistry topic text' },
+          sp: { type: 'string', description: 'Optional special note' },
+          cp: { type: 'boolean', description: 'Checkpoint week flag' },
+          hol: { type: 'boolean', description: 'Holiday week flag' },
+          resetWeek: { type: 'boolean', description: 'True to revert to default' },
+          weeks: {
+            type: 'array',
+            description: 'Optional batch edits for multiple weeks',
+            items: {
+              type: 'object',
+              properties: {
+                weekNumber: { type: 'integer' },
+                mp: { type: 'string' },
+                ma: { type: 'string' },
+                p: { type: 'string' },
+                c: { type: 'string' },
+                sp: { type: 'string' },
+                cp: { type: 'boolean' },
+                hol: { type: 'boolean' },
+                resetWeek: { type: 'boolean' }
+              },
+              required: ['weekNumber']
+            }
+          }
+        }
+      }
+    },
+    {
+      type: 'function',
+      name: 'edit_day_template',
+      description: 'Permanently customize the base recurring daily timeline template for a day type (saved in Firebase Firestore tpl_ovr_<KEY> and synced to Android Alarms). Keys: A (normal non-gym), A_GYM (normal gym day), B_EARLY, B_AM, B_PM, C (Tue full day), D (Fri Physics), SUN.',
+      parameters: {
+        type: 'object',
+        properties: {
+          templateKey: { type: 'string', enum: ['A', 'A_GYM', 'B_EARLY', 'B_AM', 'B_PM', 'C', 'D', 'SUN'] },
+          resetTemplate: { type: 'boolean' },
+          blocks: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                period: { type: 'string', enum: ['morning', 'afternoon', 'night'] },
+                start: { type: 'string', description: 'HH:MM 24h' },
+                end: { type: 'string', description: 'HH:MM 24h' },
+                task: { type: 'string' },
+                kind: { type: 'string', enum: ['routine', 'gym', 'class', 'maths', 'physics', 'chemistry', 'review', 'break', 'sleep'] }
+              },
+              required: ['start', 'task']
+            }
+          }
+        },
+        required: ['templateKey']
+      }
+    },
+    {
+      type: 'function',
+      name: 'edit_plan_settings',
+      description: 'Update global plan settings in Firebase Firestore: examDate, startDate, daily habits (1-6), topic matrix additions/updates/removals, and Golden Rules.',
+      parameters: {
+        type: 'object',
+        properties: {
+          examDate: { type: 'string', description: 'YYYY-MM-DD' },
+          startDate: { type: 'string', description: 'YYYY-MM-DD' },
+          habits: { type: 'array', items: { type: 'string' }, description: '1-6 daily habit labels' },
+          topicAdd: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                id: { type: 'string' },
+                subject: { type: 'string', enum: ['maths', 'physics', 'chemistry'] },
+                tier: { type: 'string', enum: ['red', 'orange', 'green'] },
+                title: { type: 'string' }
+              },
+              required: ['id', 'subject', 'tier', 'title']
+            }
+          },
+          topicUpdate: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                id: { type: 'string' },
+                tier: { type: 'string', enum: ['red', 'orange', 'green'] },
+                title: { type: 'string' }
+              },
+              required: ['id']
+            }
+          },
+          topicRemove: { type: 'array', items: { type: 'string' } },
+          goldenRules: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                title: { type: 'string' },
+                text: { type: 'string' }
+              },
+              required: ['title', 'text']
+            }
+          }
+        }
+      }
+    },
+    {
+      type: 'function',
       name: 'manage_custom_alarm',
       description: 'Add or delete a custom native Android ringing alarm (isAlarm=true) or reminder notification (isAlarm=false), once or daily. Saved to Firebase.',
       parameters: {
@@ -340,12 +458,17 @@
     const sCfg = getSleepCfg();
     const gCfg = getGymCfg();
     const sched = getWeekSched();
-    const ow = PLAN.ourWeeks[topicWeek(sl.realW)] || PLAN.ourWeeks[0];
+    const ow = typeof getWeekPlan === 'function' ? getWeekPlan(sl.realW) : (PLAN.ourWeeks[topicWeek(sl.realW)] || PLAN.ourWeeks[0]);
+    const habits = typeof getHabits === 'function' ? getHabits() : HUB.habits;
+    const topics = typeof getTopicMatrix === 'function' ? getTopicMatrix() : HUB.topicMatrix;
+    const pCfg = typeof getPlanCfg === 'function' ? getPlanCfg() : { startDate: '2026-12-28', examDate: '2027-08-01' };
     const overrides = Object.entries(db.extra)
       .filter(([k]) => k.startsWith('day_ovr_'))
       .map(([k, v]) => { try { return JSON.parse(v); } catch { return { key: k }; } });
+    const customTemplates = Object.keys(db.extra).filter(k => k.startsWith('tpl_ovr_')).map(k => k.slice(8));
+    const customWeeksCount = Object.keys(db.extra).filter(k => k.startsWith('week_ovr_')).length;
     const alarms = getAllCustomAlarms();
-    const weakTopics = HUB.topicMatrix
+    const weakTopics = topics
       .filter(t => t.tier === 'red' || extra('skill-' + t.id) === '0')
       .slice(0, 14)
       .map(t => `${t.subject}:${t.title}`);
@@ -357,15 +480,19 @@
     return {
       profile: session?.id,
       profileName: people[session?.id],
+      planConfig: pCfg,
       sriLankaClock: { iso: sl.iso, dateStr: sl.dateStr, timeStr: sl.timeStr, preStart: sl.preStart, currentWeek: 'W' + (sl.realW + 1), currentDayIndex: sl.realD, daysLeftToExam: sl.daysLeft },
       activeWeekPlan: ow,
+      customWeeksCount,
+      customTemplates,
       sleepConfig: sCfg,
       gymConfig: gCfg,
       weeklySchedule: sched,
       rampStage: getRampStage(w),
       dateOverrides: overrides,
       customAlarms: alarms,
-      todayHabits: `${habitCount(sl.clampedDayIndex)}/4`,
+      todayHabits: `${habitCount(sl.clampedDayIndex)}/${habits.length}`,
+      habitsList: habits,
       todayMinutesLogged: num(db.times[sl.realW + '-' + sl.realD]?.done),
       dueReviews13721: dueRevs,
       openErrors: openErrs,
@@ -378,8 +505,12 @@
     const sl = getSLClock();
     const sCfg = getSleepCfg();
     const gCfg = getGymCfg();
-    const ow = PLAN.ourWeeks[topicWeek(sl.realW)] || PLAN.ourWeeks[0];
+    const ow = typeof getWeekPlan === 'function' ? getWeekPlan(sl.realW) : (PLAN.ourWeeks[topicWeek(sl.realW)] || PLAN.ourWeeks[0]);
+    const habits = typeof getHabits === 'function' ? getHabits() : HUB.habits;
+    const pCfg = typeof getPlanCfg === 'function' ? getPlanCfg() : { startDate: '2026-12-28', examDate: '2027-08-01' };
     const ovrDates = Object.keys(db.extra).filter(k => k.startsWith('day_ovr_')).map(k => k.slice(8)).slice(0, 8);
+    const customTemplates = Object.keys(db.extra).filter(k => k.startsWith('tpl_ovr_')).map(k => k.slice(8));
+    const customWeeksCount = Object.keys(db.extra).filter(k => k.startsWith('week_ovr_')).length;
     const alarmCnt = Object.keys(db.extra).filter(k => k.startsWith('calarm_')).length;
     const dueCnt = allReviews().filter(a => a.late).length;
     const errCnt = entries('error').filter(x => !db.ticks[x.key]).length;
@@ -391,23 +522,27 @@
       iso: sl.iso,
       day: days[sl.realD],
       time: sl.time24,
+      exam: pCfg.examDate,
       daysLeft: sl.daysLeft,
       week: 'W' + (sl.realW + 1),
       topics: { mp: ow.mp, ma: ow.ma, p: ow.p, c: ow.c },
+      customWeeks: customWeeksCount,
+      customTemplates,
       sleep: `${sCfg.sleepHours}h (cls:${sCfg.classWake}, norm:${sCfg.normalWake}, prep:${sCfg.prepMins}m)`,
       gym: gCfg.enabled ? `${gCfg.start} ${gCfg.duration}m days:${gCfg.days.join(',')}` : 'off',
       overrides: ovrDates,
       customAlarms: alarmCnt,
-      habits: `${habitCount(sl.clampedDayIndex)}/4`,
+      habits: `${habitCount(sl.clampedDayIndex)}/${habits.length}`,
       dueRev: dueCnt,
       openErr: errCnt,
       mem: aiMem.slice(-6).map(m => m.note)
     };
     return [
       'StudyBloom AI Agent (2027 A/L Maths, Sinhala, fast & concise).',
+      '100% Database-Driven Control: You can directly edit the entire 31-week syllabus (edit_week_plan), permanently rewrite weekday base templates (edit_day_template), update exam date/start date/habits/topic list/golden rules (edit_plan_settings), replan missed days (replan_missed_work), override single dates (set_date_schedule_override), and manage alarms (manage_custom_alarm). All changes sync to Firebase Firestore and Android Alarms.',
       'Rules: 6h sleep (6AM gym/class -> 05:30 wake, 23:30 bed; normal -> 06:00 wake, 00:00 bed). Gym Mon(0)/Wed(2)/Sat(5) 06:00 (Theekshana 180m incl Ashinsha pickup/drop, Ashinsha 150m). Tue(1) 06-20 Chem+Maths class. Fri(4) 06-14 Physics class. Combined Maths #1 priority.',
       'Use live summary below directly; do NOT call get_study_snapshot unless user asks for detailed weak topics/errors/alarms list.',
-      'For missed days use replan_missed_work; single-date edits use set_date_schedule_override; alarms/reminders use manage_custom_alarm. Dates YYYY-MM-DD, times 24h HH:MM. Reply briefly in Sinhala.',
+      'Dates YYYY-MM-DD, times 24h HH:MM. Reply briefly in Sinhala.',
       'Live:' + JSON.stringify(mini),
       kb ? ('KB:' + kb.slice(0, 2000)) : ''
     ].filter(Boolean).join('\n');
@@ -420,16 +555,18 @@
       const to = Math.min(31, Number(args?.toWeek) || 31);
       const out = [];
       for (let i = from - 1; i < to; i++) {
-        const ow = PLAN.ourWeeks[topicWeek(i)] || PLAN.ourWeeks[0];
-        out.push({ week: 'W' + (i + 1), mp: ow.mp, ma: ow.ma, p: ow.p, c: ow.c, sp: ow.sp || '' });
+        const ow = typeof getWeekPlan === 'function' ? getWeekPlan(i) : (PLAN.ourWeeks[topicWeek(i)] || PLAN.ourWeeks[0]);
+        out.push({ week: 'W' + (i + 1), mp: ow.mp, ma: ow.ma, p: ow.p, c: ow.c, sp: ow.sp || '', custom: !!ow._custom });
       }
       return { weeks: out };
     }
     if (name === 'search_study_knowledge') {
       const q = String(args?.query || '').toLowerCase();
       const hits = [];
-      PLAN.goldenRules.forEach(([h, t]) => { if ((h + ' ' + t).toLowerCase().includes(q) || !q) hits.push(`${h}: ${t}`); });
-      Object.entries(PLAN.strategies).forEach(([sub, arr]) => arr.forEach(s => { if (s.toLowerCase().includes(q)) hits.push(`[${sub}] ${s}`); }));
+      const gRules = typeof getGoldenRules === 'function' ? getGoldenRules() : PLAN.goldenRules;
+      const gStrats = typeof getStrategies === 'function' ? getStrategies() : PLAN.strategies;
+      gRules.forEach(([h, t]) => { if ((h + ' ' + t).toLowerCase().includes(q) || !q) hits.push(`${h}: ${t}`); });
+      Object.entries(gStrats).forEach(([sub, arr]) => arr.forEach(s => { if (s.toLowerCase().includes(q)) hits.push(`[${sub}] ${s}`); }));
       PLAN.catchupRules.forEach(s => { if (s.toLowerCase().includes(q)) hits.push('[catchup] ' + s); });
       const kb = getAiKb();
       if (kb && (!q || kb.toLowerCase().includes(q))) hits.push('[KB] ' + kb.slice(0, 1200));
@@ -476,6 +613,36 @@
     }
     if (name === 'swap_or_customize_week_topics') {
       return [`⇄ W${a.weekA} සහ W${a.weekB} පාඩම් මාරු කිරීම`];
+    }
+    if (name === 'edit_week_plan') {
+      const list = Array.isArray(a.weeks) && a.weeks.length ? a.weeks : (a.weekNumber ? [a] : []);
+      return list.map(wItem => {
+        if (wItem.resetWeek) return `↺ W${wItem.weekNumber}: Default පාඩම් වලට Reset කිරීම`;
+        const parts = [];
+        if (wItem.mp) parts.push(`Pure: ${wItem.mp}`);
+        if (wItem.ma) parts.push(`Applied: ${wItem.ma}`);
+        if (wItem.p) parts.push(`Phy: ${wItem.p}`);
+        if (wItem.c) parts.push(`Chem: ${wItem.c}`);
+        if (wItem.sp !== undefined) parts.push(`Note: ${wItem.sp}`);
+        return `📚 W${wItem.weekNumber} පාඩම් වෙනස් කිරීම: ${parts.join(' | ') || 'Update'}`;
+      });
+    }
+    if (name === 'edit_day_template') {
+      if (a.resetTemplate) return [`↺ ${a.templateKey} Base Template එක Default වලට Reset කිරීම`];
+      const cnt = Array.isArray(a.blocks) ? a.blocks.length : 0;
+      const preview = (a.blocks || []).slice(0, 5).map(b => `${b.start} ${b.task}`).join(' · ');
+      return [`🗂️ ${a.templateKey} Base Template ස්ථිරවම වෙනස් කිරීම (Blocks ${cnt}ක්)${preview ? ': ' + preview : ''}`];
+    }
+    if (name === 'edit_plan_settings') {
+      const bits = [];
+      if (a.examDate) bits.push(`Exam Date → ${a.examDate}`);
+      if (a.startDate) bits.push(`Start Date → ${a.startDate}`);
+      if (Array.isArray(a.habits)) bits.push(`Habits (${a.habits.length}): ${a.habits.join(', ')}`);
+      if (Array.isArray(a.topicAdd) && a.topicAdd.length) bits.push(`Topics +${a.topicAdd.length}`);
+      if (Array.isArray(a.topicUpdate) && a.topicUpdate.length) bits.push(`Topics ~${a.topicUpdate.length}`);
+      if (Array.isArray(a.topicRemove) && a.topicRemove.length) bits.push(`Topics -${a.topicRemove.length}`);
+      if (Array.isArray(a.goldenRules) && a.goldenRules.length) bits.push(`Golden Rules (${a.goldenRules.length})`);
+      return [`⚙️ Global Plan Settings: ${bits.join(' · ') || 'Update'}`];
     }
     if (name === 'manage_custom_alarm') {
       if (a.action === 'delete') return [`🗑️ Custom Alarm ඉවත් කිරීම: ${a.key}`];
@@ -582,6 +749,109 @@
       }
       return;
     }
+    if (name === 'edit_week_plan') {
+      const list = Array.isArray(a.weeks) && a.weeks.length ? a.weeks : (a.weekNumber ? [a] : []);
+      list.forEach(item => {
+        const idx = Number(item.weekNumber) - 1;
+        if (!Number.isInteger(idx) || idx < 0 || idx >= 31) return;
+        const key = 'week_ovr_' + idx;
+        if (item.resetWeek) { delete db.extra[key]; return; }
+        let cur = {};
+        try { cur = JSON.parse(db.extra[key] || '{}') || {}; } catch { cur = {}; }
+        for (const f of ['mp', 'ma', 'p', 'c', 'sp']) {
+          if (typeof item[f] === 'string') cur[f] = item[f].trim().slice(0, 240);
+        }
+        if (typeof item.cp === 'boolean') cur.cp = item.cp;
+        if (typeof item.hol === 'boolean') cur.hol = item.hol;
+        put(key, JSON.stringify(cur));
+      });
+      return;
+    }
+    if (name === 'edit_day_template') {
+      const tplKey = String(a.templateKey || '');
+      const validKeys = ['A', 'A_GYM', 'B_EARLY', 'B_AM', 'B_PM', 'C', 'D', 'SUN'];
+      if (!validKeys.includes(tplKey)) return;
+      const key = 'tpl_ovr_' + tplKey;
+      if (a.resetTemplate) { delete db.extra[key]; return; }
+      if (!Array.isArray(a.blocks) || !a.blocks.length) return;
+      const validKinds = ['routine', 'gym', 'class', 'maths', 'physics', 'chemistry', 'review', 'break', 'sleep'];
+      const cleaned = a.blocks
+        .filter(b => b && /^\d{2}:\d{2}$/.test(b.start || '') && typeof b.task === 'string' && b.task.trim())
+        .map((b, i) => ({
+          id: 't' + (i + 1),
+          period: ['morning', 'afternoon', 'night'].includes(b.period) ? b.period : (parseMins(b.start) < 720 ? 'morning' : parseMins(b.start) < 1140 ? 'afternoon' : 'night'),
+          start: b.start,
+          end: /^\d{2}:\d{2}$/.test(b.end || '') ? b.end : '',
+          task: b.task.trim().slice(0, 180),
+          kind: validKinds.includes(b.kind) ? b.kind : 'review'
+        }));
+      if (cleaned.length) put(key, JSON.stringify(cleaned));
+      return;
+    }
+    if (name === 'edit_plan_settings') {
+      if (a.examDate || a.startDate) {
+        const cur = typeof getPlanCfg === 'function' ? getPlanCfg() : { startDate: '2026-12-28', examDate: '2027-08-01' };
+        if (/^\d{4}-\d{2}-\d{2}$/.test(a.examDate || '')) cur.examDate = a.examDate;
+        if (/^\d{4}-\d{2}-\d{2}$/.test(a.startDate || '')) cur.startDate = a.startDate;
+        put('plan_cfg', JSON.stringify(cur));
+      }
+      if (Array.isArray(a.habits)) {
+        const cleanHabits = a.habits.map(s => String(s || '').trim()).filter(Boolean).slice(0, 6);
+        if (cleanHabits.length) put('custom_habits', JSON.stringify(cleanHabits));
+      }
+      if ((Array.isArray(a.topicAdd) && a.topicAdd.length) || (Array.isArray(a.topicUpdate) && a.topicUpdate.length) || (Array.isArray(a.topicRemove) && a.topicRemove.length)) {
+        let delta = { add: [], update: {}, remove: [] };
+        try {
+          const parsed = JSON.parse(db.extra.custom_topics || '{}');
+          if (parsed && typeof parsed === 'object') {
+            delta.add = Array.isArray(parsed.add) ? parsed.add : [];
+            delta.update = (parsed.update && typeof parsed.update === 'object' && !Array.isArray(parsed.update)) ? parsed.update : {};
+            delta.remove = Array.isArray(parsed.remove) ? parsed.remove : [];
+          }
+        } catch { }
+        if (Array.isArray(a.topicRemove)) {
+          const rs = new Set(delta.remove.map(String));
+          a.topicRemove.forEach(id => rs.add(String(id)));
+          delta.remove = [...rs];
+        }
+        if (Array.isArray(a.topicUpdate)) {
+          a.topicUpdate.forEach(u => {
+            if (!u || !u.id) return;
+            delta.update[String(u.id)] = {
+              ...(delta.update[String(u.id)] || {}),
+              ...(['red', 'orange', 'green'].includes(u.tier) ? { tier: u.tier } : {}),
+              ...(typeof u.title === 'string' && u.title.trim() ? { title: u.title.trim().slice(0, 120) } : {})
+            };
+          });
+        }
+        if (Array.isArray(a.topicAdd)) {
+          const existingIds = new Set(delta.add.map(x => x.id));
+          a.topicAdd.forEach(t => {
+            if (!t || !t.id || !t.title) return;
+            const id = String(t.id).replace(/[^a-z0-9_-]/gi, '').slice(0, 40);
+            if (id && !existingIds.has(id)) {
+              existingIds.add(id);
+              delta.add.push({
+                id,
+                subject: ['maths', 'physics', 'chemistry'].includes(t.subject) ? t.subject : 'maths',
+                tier: ['red', 'orange', 'green'].includes(t.tier) ? t.tier : 'orange',
+                title: String(t.title).trim().slice(0, 120)
+              });
+            }
+          });
+        }
+        put('custom_topics', JSON.stringify(delta));
+      }
+      if (Array.isArray(a.goldenRules) && a.goldenRules.length) {
+        let curRules = {};
+        try { curRules = JSON.parse(db.extra.custom_rules || '{}') || {}; } catch { curRules = {}; }
+        curRules.goldenRules = a.goldenRules
+          .filter(r => r && r.title)
+          .map(r => [String(r.title).trim().slice(0, 80), String(r.text || '').trim().slice(0, 260)]);
+        put('custom_rules', JSON.stringify(curRules));
+      }
+      return;
+    }
     if (name === 'manage_custom_alarm') {
       if (a.action === 'delete' && a.key && a.key.startsWith('calarm_')) {
         delete db.extra[a.key];
@@ -612,7 +882,8 @@
       }
       if (a.habitsDoneAll) {
         const idx = wk * 7 + dy;
-        for (let h = 0; h < 4; h++) db.ticks['habit-' + idx + '-' + h] = true;
+        const hCount = typeof getHabits === 'function' ? getHabits().length : 4;
+        for (let h = 0; h < hCount; h++) db.ticks['habit-' + idx + '-' + h] = true;
       }
       if (a.tickKey && /^[a-z0-9_-]{1,100}$/i.test(a.tickKey)) {
         db.ticks[a.tickKey] = a.tickValue !== false;
