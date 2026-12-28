@@ -25,21 +25,30 @@ jobs:
         uses: actions/checkout@v4
       - name: Setup Pages
         uses: actions/configure-pages@v5
-      - name: Inject Gemini API Key from GitHub Secret
+      - name: Inject Gemini API Keys from GitHub Secrets
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_API_KEY_2: ${{ secrets.GEMINI_API_KEY_2 }}
+          GEMINI_API_KEY_3: ${{ secrets.GEMINI_API_KEY_3 }}
         run: |
-          if [ -n "$GEMINI_API_KEY" ]; then
-            node -e '
-              const fs = require("fs");
+          node -e '
+            const fs = require("fs");
+            const keys = [process.env.GEMINI_API_KEY, process.env.GEMINI_API_KEY_2, process.env.GEMINI_API_KEY_3]
+              .filter(Boolean)
+              .join(",")
+              .split(/[\s,;]+/)
+              .map(s => s.trim())
+              .filter(Boolean);
+            const unique = [...new Set(keys)];
+            if (unique.length) {
               const p = "ai-agent.js";
               const src = fs.readFileSync(p, "utf8");
-              fs.writeFileSync(p, src.replace("__STUDYBLOOM_GEMINI_API_KEY__", process.env.GEMINI_API_KEY), "utf8");
-            '
-            echo "Injected GEMINI_API_KEY into ai-agent.js"
-          else
-            echo "GEMINI_API_KEY secret not set; using user-entered key in UI"
-          fi
+              fs.writeFileSync(p, src.replace("__STUDYBLOOM_GEMINI_API_KEY__", unique.join(",")), "utf8");
+              console.log("Injected " + unique.length + " Gemini API key(s) into ai-agent.js");
+            } else {
+              console.log("GEMINI_API_KEY secret not set; using user-entered key in UI");
+            }
+          '
       - name: Upload artifact
         uses: actions/upload-pages-artifact@v3
         with:

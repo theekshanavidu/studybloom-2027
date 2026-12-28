@@ -5,15 +5,38 @@
   const INTERACTIONS_URL = 'https://generativelanguage.googleapis.com/v1beta/interactions';
   const BUILTIN_KEY_TOKEN = '__STUDYBLOOM_GEMINI_API_KEY__';
 
-  function getDefaultApiKey() {
+  function parseApiKeys(raw) {
+    if (!raw) return [];
+    const seen = new Set();
+    const out = [];
+    String(raw)
+      .split(/[\s,;]+/)
+      .map(s => s.trim())
+      .filter(s => s && !s.startsWith('__STUDYBLOOM_'))
+      .forEach(k => {
+        if (!seen.has(k)) { seen.add(k); out.push(k); }
+      });
+    return out;
+  }
+
+  function getBuiltInKeys() {
+    const parts = [];
     try {
       if (typeof window.AndroidBridge !== 'undefined' && typeof window.AndroidBridge.getBuiltInGeminiKey === 'function') {
-        const k = String(window.AndroidBridge.getBuiltInGeminiKey() || '').trim();
-        if (k) return k;
+        parts.push(String(window.AndroidBridge.getBuiltInGeminiKey() || ''));
       }
     } catch { }
-    if (BUILTIN_KEY_TOKEN && !BUILTIN_KEY_TOKEN.startsWith('__')) return BUILTIN_KEY_TOKEN;
-    return '';
+    if (BUILTIN_KEY_TOKEN && !BUILTIN_KEY_TOKEN.startsWith('__')) parts.push(BUILTIN_KEY_TOKEN);
+    return parseApiKeys(parts.join(','));
+  }
+
+  function getDefaultApiKey() {
+    return getBuiltInKeys().join(',');
+  }
+
+  function getApiKeyPool(cfg) {
+    const merged = [...parseApiKeys(cfg?.apiKey || ''), ...getBuiltInKeys()];
+    return [...new Set(merged)];
   }
 
   const DEFAULT_AI_CFG = {
@@ -24,14 +47,38 @@
     confirmBeforeChange: true // Option (A): always preview & ask confirmation first
   };
 
-  // In-memory chat session per profile
+  // In-memory chat session per profile & per-(model, key) cooldown cache
   const chatSessions = new Map();
-  let cachedFallbackModel = '';
+  const slotCooldowns = new Map();
+  const slotTransientCooldowns = new Set();
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
   let aiBusy = false;
+  let aiBusyStatus = '';
   let aiBusyStartMs = 0;
   let aiBusyTimer = null;
   let androidReqSeq = 1;
   const pendingHttp = new Map();
+
+  function slotKey(model, key) { return model + '::' + key; }
+  function isCooledDown(model, key) {
+    const exp = slotCooldowns.get(slotKey(model, key)) || 0;
+    return Date.now() < exp;
+  }
+  function isHardCooledDown(model, key) {
+    const sk = slotKey(model, key);
+    return isCooledDown(model, key) && !slotTransientCooldowns.has(sk);
+  }
+  function markCooldown(model, key, ms, isTransient = false) {
+    const sk = slotKey(model, key);
+    slotCooldowns.set(sk, Date.now() + ms);
+    if (isTransient) slotTransientCooldowns.add(sk);
+    else slotTransientCooldowns.delete(sk);
+  }
+  function clearCooldown(model, key) {
+    const sk = slotKey(model, key);
+    slotCooldowns.delete(sk);
+    slotTransientCooldowns.delete(sk);
+  }
 
   window.__onAndroidHttpDone = function (reqId, status, bodyText) {
     const entry = pendingHttp.get(String(reqId));
@@ -44,7 +91,8 @@
     try {
       const raw = JSON.parse(localStorage.getItem(AI_CFG_KEY) || '{}');
       const merged = { ...DEFAULT_AI_CFG, ...(raw && typeof raw === 'object' ? raw : {}) };
-      if (!String(merged.apiKey || '').trim()) merged.apiKey = getDefaultApiKey();
+      const pool = getApiKeyPool(merged);
+      if (pool.length) merged.apiKey = pool.join(',');
       return merged;
     } catch {
       return { ...DEFAULT_AI_CFG, apiKey: getDefaultApiKey() };
@@ -64,6 +112,8 @@
     if (!chatSessions.has(profileId)) {
       chatSessions.set(profileId, {
         prevInteractionId: '',
+        prevInteractionKey: '',
+        prevInteractionModel: '',
         messages: [
           {
             id: 'welcome',
@@ -517,11 +567,21 @@
     let aiMem = [];
     try { aiMem = JSON.parse(extra('ai_mem', '[]')); } catch { aiMem = []; }
     const kb = getAiKb().trim();
+    const wb = typeof getWakeBedInfo === 'function' ? getWakeBedInfo(sl.realD, sl.realW) : null;
+    const dType = typeof getEffectiveDayType === 'function' ? getEffectiveDayType(sl.realD, sl.realW) : 'A';
+    const todayBlocks = typeof buildDayBlocks === 'function'
+      ? buildDayBlocks(sl.realW, sl.realD).slice(0, 14).map(b => `${b.time} ${b.task}`).join(' | ')
+      : '';
     const mini = {
       profile: session?.id,
       iso: sl.iso,
       day: days[sl.realD],
       time: sl.time24,
+      dayType: dType,
+      todayWake: wb ? wb.todayWake24 : sCfg.normalWake,
+      tonightBed: wb ? wb.tonightBed24 : '00:00',
+      tomorrowWake: wb ? wb.tomorrowWake24 : sCfg.normalWake,
+      todayBlocks,
       exam: pCfg.examDate,
       daysLeft: sl.daysLeft,
       week: 'W' + (sl.realW + 1),
@@ -961,35 +1021,171 @@
     };
   }
 
-  async function callInteractions(payload, cfg) {
-    const headers = { 'Content-Type': 'application/json', 'x-goog-api-key': cfg.apiKey.trim() };
-    let usedModel = payload.model;
-    let res = await aiPostJson(INTERACTIONS_URL, headers, payload);
+  function shortModelLabel(model) {
+    if (model === 'gemini-4-neon') return '⚡ Neon';
+    if (model === 'gemini-4-hydrogen') return '🚀 Hydrogen';
+    if (model === 'gemini-2.5-flash') return '✨ 2.5 Flash';
+    return model;
+  }
 
-    // If API rejects generation_config.thinking_level with 400, retry cleanly without it
-    if (res.status === 400 && payload.generation_config && /thinking_level|generation_config/i.test(res.text)) {
-      const stripped = { ...payload };
-      delete stripped.generation_config;
-      res = await aiPostJson(INTERACTIONS_URL, headers, stripped);
+  function getModelChain(cfg) {
+    if (cfg.model === 'gemini-4-hydrogen') {
+      return ['gemini-4-hydrogen', 'gemini-4-neon', 'gemini-2.5-flash'];
     }
+    return ['gemini-4-neon', ...(cfg.autoFallbackHydrogen ? ['gemini-4-hydrogen'] : []), 'gemini-2.5-flash'];
+  }
 
-    if (res.status >= 400 && cfg.autoFallbackHydrogen && usedModel !== 'gemini-4-hydrogen' && [400, 403, 404, 429].includes(res.status)) {
-      const fbPayload = { ...payload, model: 'gemini-4-hydrogen' };
-      usedModel = 'gemini-4-hydrogen';
-      res = await aiPostJson(INTERACTIONS_URL, headers, fbPayload);
-      if (res.status === 400 && fbPayload.generation_config && /thinking_level|generation_config/i.test(res.text)) {
-        delete fbPayload.generation_config;
-        res = await aiPostJson(INTERACTIONS_URL, headers, fbPayload);
+  function extractErrMsg(text) {
+    try { return String(JSON.parse(text)?.error?.message || text).slice(0, 260); } catch { return String(text || '').slice(0, 260); }
+  }
+
+  function recentContextInput(cs, userText) {
+    const recent = (cs?.messages || [])
+      .filter(m => m && !m.isError && m.id !== 'welcome' && typeof m.text === 'string')
+      .slice(-4);
+    if (!recent.length) return userText;
+    const hist = recent.map(m => (m.role === 'user' ? 'User: ' : 'Assistant: ') + m.text.slice(0, 280)).join('\n');
+    return `Recent context:\n${hist}\n\nCurrent request:\n${userText}`;
+  }
+
+  function convertToolsToGenerateContent(toolDefs) {
+    return [{
+      functionDeclarations: toolDefs.map(t => ({
+        name: t.name,
+        description: t.description,
+        parameters: t.parameters
+      }))
+    }];
+  }
+
+  function normalizeGenerateContentResponse(data) {
+    const outText = [];
+    const calls = [];
+    const parts = data?.candidates?.[0]?.content?.parts || [];
+    for (const p of parts) {
+      if (typeof p.text === 'string' && p.text) outText.push(p.text);
+      else if (p.functionCall) {
+        calls.push({
+          id: 'gc_' + uid().slice(0, 8),
+          name: p.functionCall.name,
+          args: p.functionCall.args || {}
+        });
       }
-      if (res.status >= 200 && res.status < 300) cachedFallbackModel = 'gemini-4-hydrogen';
+    }
+    return { id: '', text: outText.join('\n').trim(), calls };
+  }
+
+  async function callGenerateContentFallback(key, sys, inputVal, toolDefs) {
+    const url = 'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent';
+    const headers = { 'Content-Type': 'application/json', 'x-goog-api-key': key };
+    const textInput = typeof inputVal === 'string' ? inputVal : JSON.stringify(inputVal);
+    const body = {
+      systemInstruction: { parts: [{ text: sys }] },
+      contents: [{ role: 'user', parts: [{ text: textInput }] }],
+      tools: convertToolsToGenerateContent(toolDefs)
+    };
+    const res = await aiPostJson(url, headers, body);
+    return res;
+  }
+
+  async function callInteractionsWithFailover({ basePayload, sys, cfg, keys, prevKey, prevModel, fallbackInputText, onStatus }) {
+    const modelChain = getModelChain(cfg);
+    let lastStatus = 0;
+    let lastMsg = 'No available API keys.';
+    const attemptedSlots = new Set();
+
+    async function trySlot(model, key, keyIdx) {
+      const sk = slotKey(model, key);
+      attemptedSlots.add(sk);
+      if (onStatus) onStatus(`${shortModelLabel(model)} · Key #${keyIdx + 1}...`);
+      const headers = { 'Content-Type': 'application/json', 'x-goog-api-key': key };
+      const payload = { ...basePayload, model };
+      if (payload.previous_interaction_id && (key !== prevKey || model !== prevModel)) {
+        delete payload.previous_interaction_id;
+        if (typeof payload.input === 'string' && fallbackInputText) payload.input = fallbackInputText;
+      }
+
+      let res = await aiPostJson(INTERACTIONS_URL, headers, payload);
+
+      // Strip unsupported generation_config.thinking_level and retry same slot
+      if (res.status === 400 && payload.generation_config && /thinking_level|generation_config/i.test(res.text)) {
+        const stripped = { ...payload };
+        delete stripped.generation_config;
+        res = await aiPostJson(INTERACTIONS_URL, headers, stripped);
+      }
+
+      // If previous_interaction_id expired/rejected, retry cleanly without it
+      if ((res.status === 400 || res.status === 404) && payload.previous_interaction_id && /previous_interaction_id|interaction/i.test(res.text)) {
+        const stripped = { ...payload };
+        delete stripped.previous_interaction_id;
+        if (typeof stripped.input === 'string' && fallbackInputText) stripped.input = fallbackInputText;
+        res = await aiPostJson(INTERACTIONS_URL, headers, stripped);
+      }
+
+      if (res.status >= 200 && res.status < 300) {
+        clearCooldown(model, key);
+        return { ok: true, data: JSON.parse(res.text), usedModel: model, usedKey: key, usedKeyIndex: keyIdx + 1, transport: 'interactions' };
+      }
+
+      lastStatus = res.status;
+      lastMsg = extractErrMsg(res.text);
+      if (res.status === 429) {
+        const isDaily = /daily|exhausted|quota/i.test(res.text);
+        markCooldown(model, key, isDaily ? 300000 : 90000, false);
+      } else if (res.status === 401 || res.status === 403) {
+        markCooldown(model, key, 600000, false);
+      } else if (res.status === 503 || res.status === 500 || res.status === 502 || res.status === 504 || res.status === 0) {
+        markCooldown(model, key, 12000, true);
+        await sleep(500);
+      }
+      return { ok: false, status: res.status, message: lastMsg };
     }
 
-    if (res.status < 200 || res.status >= 300) {
-      let msg = res.text;
-      try { msg = JSON.parse(res.text)?.error?.message || res.text; } catch { }
-      throw new Error(`HTTP ${res.status}: ${String(msg).slice(0, 260)}`);
+    // Pass 1: Strict model-by-model order across all NON-cooled-down keys (Neon K1->K2->K3, then Hydrogen K1->K2->K3, then 2.5 Flash)
+    for (const model of modelChain) {
+      for (let i = 0; i < keys.length; i++) {
+        const key = keys[i];
+        if (isCooledDown(model, key)) continue;
+        const r = await trySlot(model, key, i);
+        if (r.ok) return r;
+      }
     }
-    return { data: JSON.parse(res.text), usedModel };
+
+    // Pass 2: If transient 503/network spikes cooled slots down, wait briefly and retry non-hard-cooled slots once
+    const hasTransientToRetry = modelChain.some(model => keys.some(k => !isHardCooledDown(model, k) && slotTransientCooldowns.has(slotKey(model, k))));
+    if (hasTransientToRetry) {
+      await sleep(1000);
+      for (const model of modelChain) {
+        for (let i = 0; i < keys.length; i++) {
+          const key = keys[i];
+          if (isHardCooledDown(model, key) || !slotTransientCooldowns.has(slotKey(model, key))) continue;
+          const r = await trySlot(model, key, i);
+          if (r.ok) return r;
+        }
+      }
+    }
+
+    // Final Tier: Standard generateContent endpoint fallback (gemini-2.5-flash) across Key 1 -> Key 2 -> Key 3
+    for (let i = 0; i < keys.length; i++) {
+      const key = keys[i];
+      if (isHardCooledDown('gc-gemini-2.5-flash', key)) continue;
+      if (onStatus) onStatus(`✨ 2.5 Flash (Backup) · Key #${i + 1}...`);
+      const gcInput = basePayload.previous_interaction_id && fallbackInputText ? fallbackInputText : basePayload.input;
+      const res = await callGenerateContentFallback(key, sys, gcInput, TOOL_DEFS);
+      if (res.status >= 200 && res.status < 300) {
+        clearCooldown('gc-gemini-2.5-flash', key);
+        return { ok: true, data: JSON.parse(res.text), usedModel: 'gemini-2.5-flash', usedKey: key, usedKeyIndex: i + 1, transport: 'generateContent' };
+      }
+      lastStatus = res.status;
+      lastMsg = extractErrMsg(res.text);
+      if (res.status === 429) markCooldown('gc-gemini-2.5-flash', key, 90000, false);
+      else if (res.status === 401 || res.status === 403) markCooldown('gc-gemini-2.5-flash', key, 600000, false);
+      else if (res.status === 503 || res.status === 500 || res.status === 0) await sleep(500);
+    }
+
+    const err = new Error(`HTTP ${lastStatus}: ${lastMsg}`);
+    err.httpStatus = lastStatus;
+    throw err;
   }
 
   function startBusyTicker() {
@@ -1000,17 +1196,24 @@
       if (el) el.textContent = Math.max(1, Math.floor((Date.now() - aiBusyStartMs) / 1000)) + 's';
     }, 500);
   }
+  function setBusyStatus(txt) {
+    aiBusyStatus = txt;
+    const el = document.getElementById('ai-typing-status');
+    if (el) el.textContent = txt ? (' · ' + txt) : '';
+  }
   function stopBusyTicker() {
     clearInterval(aiBusyTimer);
     aiBusyTimer = null;
+    aiBusyStatus = '';
   }
 
   async function runAiTurn(userText) {
     if (!session || aiBusy) return;
     const cfg = getAiCfg();
+    const keyPool = getApiKeyPool(cfg);
     const cs = chatFor(session.id);
 
-    if (!cfg.apiKey.trim()) {
+    if (!keyPool.length) {
       openAiSettingsModal();
       toast('මුලින්ම Gemini API Key එක paste කරන්න.');
       return;
@@ -1018,19 +1221,28 @@
 
     cs.messages.push({ id: uid(), role: 'user', text: userText });
     aiBusy = true;
+    aiBusyStatus = `${shortModelLabel(cfg.model)} · Key #1...`;
     startBusyTicker();
     renderAiIfOpen();
 
     const stagedCalls = [];
     const stagedLines = [];
     let finalText = '';
-    let usedModel = (cfg.model === 'gemini-4-neon' && cachedFallbackModel) ? cachedFallbackModel : cfg.model;
+    let usedModel = cfg.model;
+    let usedKey = '';
+    let usedKeyIndex = 1;
+    let usedTransport = 'interactions';
     let completedPrevId = cs.prevInteractionId;
+    let completedPrevKey = cs.prevInteractionKey;
+    let completedPrevModel = cs.prevInteractionModel;
     let brokeWithPendingTool = false;
 
     try {
       let prevId = cs.prevInteractionId;
+      let prevKey = cs.prevInteractionKey;
+      let prevModel = cs.prevInteractionModel;
       let nextInput = userText;
+      const fallbackInputText = recentContextInput(cs, userText);
       const sys = buildSystemInstruction();
 
       for (let hop = 0; hop < 4; hop++) {
@@ -1043,13 +1255,36 @@
         if (prevId) body.previous_interaction_id = prevId;
         if (cfg.thinkingLevel) body.generation_config = { thinking_level: cfg.thinkingLevel };
 
-        const resp = await callInteractions(body, cfg);
+        const resp = await callInteractionsWithFailover({
+          basePayload: body,
+          sys,
+          cfg,
+          keys: keyPool,
+          prevKey,
+          prevModel,
+          fallbackInputText: hop === 0 ? fallbackInputText : (typeof nextInput === 'string' ? nextInput : JSON.stringify(nextInput)),
+          onStatus: setBusyStatus
+        });
         usedModel = resp.usedModel;
-        const parsed = parseInteractionResponse(resp.data);
+        usedKey = resp.usedKey;
+        usedKeyIndex = resp.usedKeyIndex;
+        usedTransport = resp.transport;
+
+        const parsed = usedTransport === 'generateContent'
+          ? normalizeGenerateContentResponse(resp.data)
+          : parseInteractionResponse(resp.data);
         if (parsed.text) finalText = parsed.text;
 
         if (!parsed.calls.length) {
-          if (parsed.id) completedPrevId = parsed.id;
+          if (usedTransport === 'interactions' && parsed.id) {
+            completedPrevId = parsed.id;
+            completedPrevKey = usedKey;
+            completedPrevModel = usedModel;
+          } else {
+            completedPrevId = '';
+            completedPrevKey = '';
+            completedPrevModel = '';
+          }
           break;
         }
 
@@ -1097,12 +1332,23 @@
           brokeWithPendingTool = true;
           break;
         }
-        if (parsed.id) prevId = parsed.id;
-        nextInput = funcResults;
+        if (usedTransport === 'interactions' && parsed.id) {
+          prevId = parsed.id;
+          prevKey = usedKey;
+          prevModel = usedModel;
+          nextInput = funcResults;
+        } else {
+          prevId = '';
+          prevKey = '';
+          prevModel = '';
+          nextInput = `User request: ${userText}\nTool results: ${JSON.stringify(funcResults)}`;
+        }
       }
 
       // Never save an interaction ID that still has an unanswered function_call
       cs.prevInteractionId = brokeWithPendingTool ? '' : completedPrevId;
+      cs.prevInteractionKey = brokeWithPendingTool ? '' : completedPrevKey;
+      cs.prevInteractionModel = brokeWithPendingTool ? '' : completedPrevModel;
       let proposal = null;
       if (stagedCalls.length) {
         proposal = {
@@ -1118,7 +1364,7 @@
       }
 
       const elapsed = Math.max(1, Math.round((Date.now() - aiBusyStartMs) / 1000));
-      const modelTag = (usedModel === 'gemini-4-neon' ? '⚡ Neon' : '🚀 Hydrogen') + ' · ' + (cfg.thinkingLevel || 'low') + ' · ' + elapsed + 's';
+      const modelTag = `${shortModelLabel(usedModel)} · Key #${usedKeyIndex} · ${cfg.thinkingLevel || 'low'} · ${elapsed}s`;
       cs.messages.push({
         id: uid(),
         role: 'model',
@@ -1127,11 +1373,23 @@
         proposal
       });
     } catch (err) {
+      const code = Number(err?.httpStatus) || 0;
+      let friendly = '⚠️ AI සම්බන්ධතාවයේ ගැටලුවක්: ' + (err.message || err);
+      if (code === 503 || code === 500 || code === 502 || code === 504) {
+        friendly = '⏳ Google Gemini servers දැනට ඉතා කාර්යබහුලයි (High Demand · HTTP ' + code + '). API Keys 3ම සහ Backup models try කළා.\n\nතත්පර කිහිපයකින් පහළ **Retry** ඔබන්න!';
+      } else if (code === 429) {
+        friendly = '🚦 දැනට තියෙන API Keys ' + keyPool.length + 'ම තාවකාලික Rate Limit (429) එකට ළඟා වෙලා.\n\nවිනාඩියකින් පහළ **Retry** ඔබන්න!';
+      } else if (code === 401 || code === 403) {
+        friendly = '🔑 API Key අනුමැතියේ ගැටලුවක් (HTTP ' + code + '). ⚙️ **AI Settings** වල API Keys පරීක්ෂා කරන්න.';
+      } else if (code === 0) {
+        friendly = '📶 Internet සම්බන්ධතාවය පරීක්ෂා කරලා පහළ **Retry** ඔබන්න.';
+      }
       cs.messages.push({
         id: uid(),
         role: 'model',
         isError: true,
-        text: '⚠️ AI සම්බන්ධතාවයේ ගැටලුවක්: ' + (err.message || err) + '\n\n(⚙️ AI Settings වල API Key එක හා internet connection එක පරීක්ෂා කරන්න.)'
+        retryPrompt: userText,
+        text: friendly
       });
     } finally {
       aiBusy = false;
@@ -1203,8 +1461,9 @@
   window.renderAiPage = function () {
     const cfg = getAiCfg();
     const cs = chatFor(session.id);
-    const hasKey = Boolean(cfg.apiKey.trim());
-    const modelLabel = cfg.model === 'gemini-4-neon' ? '⚡ Neon' : '🚀 Hydrogen';
+    const keyPool = getApiKeyPool(cfg);
+    const hasKey = keyPool.length > 0;
+    const modelLabel = shortModelLabel(cfg.model);
     const speedLabel = cfg.thinkingLevel === 'minimal' ? 'Ultra Fast' : cfg.thinkingLevel === 'low' ? 'Fast' : cfg.thinkingLevel === 'medium' ? 'Balanced' : 'Deep';
 
     const setupBanner = hasKey ? '' :
@@ -1213,10 +1472,13 @@
 
     const msgsHtml = cs.messages.map(m =>
       '<div class="ai-msg ' + (m.role === 'user' ? 'user' : 'model') + (m.isError ? ' err' : '') + '">' +
-        '<div class="ai-bubble">' + fmtMd(m.text) + (m.meta ? '<div class="ai-meta">' + esc(m.meta) + '</div>' : '') + '</div>' +
+        '<div class="ai-bubble">' + fmtMd(m.text) +
+          (m.retryPrompt ? '<div><button type="button" class="tinted topgap" data-ai-retry="' + esc(m.retryPrompt) + '">🔄 නැවත උත්සාහ කරන්න (Retry)</button></div>' : '') +
+          (m.meta ? '<div class="ai-meta">' + esc(m.meta) + '</div>' : '') +
+        '</div>' +
         (m.proposal ? renderProposalCard(m.proposal) : '') +
       '</div>'
-    ).join('') + (aiBusy ? '<div class="ai-msg model"><div class="ai-bubble typing">✨ පිළිතුර හදමින්... <span id="ai-typing-sec">' + Math.max(1, Math.floor((Date.now() - aiBusyStartMs) / 1000)) + 's</span></div></div>' : '');
+    ).join('') + (aiBusy ? '<div class="ai-msg model"><div class="ai-bubble typing">✨ පිළිතුර හදමින්... <span id="ai-typing-sec">' + Math.max(1, Math.floor((Date.now() - aiBusyStartMs) / 1000)) + 's</span><span id="ai-typing-status">' + (aiBusyStatus ? (' · ' + esc(aiBusyStatus)) : '') + '</span></div></div>' : '');
 
     const quickPrompts = [
       '🤒 අද දවස මිස් වුණා — මේ සතියේ ඉතුරු දවස් වලට බෙදලා දාන්න',
@@ -1278,10 +1540,11 @@
 
   function openAiSettingsModal() {
     const cfg = getAiCfg();
-    const hasBuiltIn = Boolean(getDefaultApiKey());
+    const builtInCount = getBuiltInKeys().length;
+    const poolCount = getApiKeyPool(cfg).length;
     form('⚙️ StudyBloom AI Settings',
-      '<p class="tip">' + (hasBuiltIn ? 'Built-in Gemini API key එක (GitHub Secret / Android BuildConfig) සක්‍රියයි. අවශ්‍ය නම් මෙතනින් වෙන key එකක් override කරන්නත් පුළුවන්.' : 'API Key එක මේ device localStorage එකේ විතරක් ආරක්ෂිතව සුරැකේ.') + '</p>' +
-      input('apiKey', 'Gemini API Key (x-goog-api-key)', cfg.apiKey, 'password', 'placeholder="AIza... හෝ AQ...."') +
+      '<p class="tip">' + (builtInCount ? 'Built-in Gemini API keys ' + builtInCount + 'ක් (GitHub Secret / Android BuildConfig) සක්‍රියයි. පිළිවෙළ: Key #1 → Key #2 → Key #3 (Neon මුලින්ම, ඔක්කොම ඉවර වුණාම Hydrogen, ඊට පස්සේ 2.5 Flash backup).' : 'Comma හෝ අලුත් පේළියකින් API Keys කිහිපයක් දාන්න පුළුවන් — මේ device localStorage එකේ විතරක් සුරැකේ.') + '</p>' +
+      '<label class="field">Gemini API Keys (Key #1 → #2 → #3 · මුළු: ' + poolCount + 'ක්)<textarea name="apiKey" rows="3" placeholder="AQ.key1,AQ.key2,AQ.key3">' + esc(parseApiKeys(cfg.apiKey).join('\n')) + '</textarea></label>' +
       '<label class="field">ප්‍රධාන Model එක<select name="model">' +
         opts(cfg.model, [
           ['gemini-4-neon', '⚡ Gemini 4 Neon (Smartest Agent)'],
@@ -1297,11 +1560,14 @@
         ]) +
       '</select></label>' +
       tick('confirmBeforeChange', '🛡️ (A) කාලසටහන / Alarm වෙනස් කරද්දී මගෙන් Confirm අහන්න', cfg.confirmBeforeChange) +
-      tick('autoFallbackHydrogen', 'Neon quota/tier error ආවොත් auto Gemini 4 Hydrogen වලට මාරු වෙන්න', cfg.autoFallbackHydrogen),
+      tick('autoFallbackHydrogen', 'Keys ඔක්කොගෙම Neon ඉවර වුණාම Hydrogen → 2.5 Flash වලට auto මාරු වෙන්න', cfg.autoFallbackHydrogen),
       v => {
-        cachedFallbackModel = '';
+        slotCooldowns.clear();
+        slotTransientCooldowns.clear();
+        const entered = parseApiKeys(v.apiKey || '');
+        const merged = [...new Set([...entered, ...getBuiltInKeys()])];
         saveAiCfg({
-          apiKey: String(v.apiKey || '').trim() || getDefaultApiKey(),
+          apiKey: merged.join(','),
           model: v.model || 'gemini-4-neon',
           thinkingLevel: v.thinkingLevel || 'low',
           confirmBeforeChange: !!v.confirmBeforeChange,
@@ -1340,13 +1606,20 @@
       if (inp) { inp.value = chip.dataset.aiPrompt; inp.focus(); }
       return;
     }
+    const retryBtn = e.target.closest('[data-ai-retry]');
+    if (retryBtn) {
+      const prompt = retryBtn.dataset.aiRetry || '';
+      if (prompt) runAiTurn(prompt);
+      return;
+    }
     const actBtn = e.target.closest('[data-ai-act]');
     if (!actBtn) return;
     const act = actBtn.dataset.aiAct;
     if (act === 'settings') return openAiSettingsModal();
     if (act === 'speed') {
       const cfg = getAiCfg();
-      cachedFallbackModel = '';
+      slotCooldowns.clear();
+      slotTransientCooldowns.clear();
       if (cfg.model === 'gemini-4-neon' && cfg.thinkingLevel === 'low') {
         saveAiCfg({ ...cfg, model: 'gemini-4-hydrogen', thinkingLevel: 'minimal' });
         toast('🚀 Ultra Fast Mode (Gemini 4 Hydrogen · minimal)');
