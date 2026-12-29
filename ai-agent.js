@@ -2,6 +2,8 @@
 (() => {
   const AI_CFG_KEY = 'studybloom_ai_cfg_v1';
   const AI_KB_KEY = 'studybloom_ai_kb_v1';
+  const ZERO_TIER_KEY = 'studybloom_ai_zero_tier_v1';
+  const ZERO_TIER_TTL_MS = 12 * 3600 * 1000;
   const INTERACTIONS_URL = 'https://generativelanguage.googleapis.com/v1beta/interactions';
   const BUILTIN_KEY_TOKEN = '__STUDYBLOOM_GEMINI_API_KEY__';
 
@@ -59,14 +61,64 @@
   let androidReqSeq = 1;
   const pendingHttp = new Map();
 
+  function keyFp(key) {
+    const s = String(key || '');
+    let h = 0x811c9dc5;
+    for (let i = 0; i < s.length; i++) {
+      h ^= s.charCodeAt(i);
+      h = Math.imul(h, 0x01000193);
+    }
+    return (h >>> 0).toString(16) + '_' + s.length;
+  }
+  let zeroTierCache = null;
+  function loadZeroTier() {
+    if (zeroTierCache) return zeroTierCache;
+    try {
+      const raw = JSON.parse(localStorage.getItem(ZERO_TIER_KEY) || '{}');
+      zeroTierCache = (raw && typeof raw === 'object' && !Array.isArray(raw)) ? raw : {};
+    } catch {
+      zeroTierCache = {};
+    }
+    return zeroTierCache;
+  }
+  function saveZeroTier() {
+    try { localStorage.setItem(ZERO_TIER_KEY, JSON.stringify(loadZeroTier())); } catch { }
+  }
+  function isZeroTier(model, key) {
+    const map = loadZeroTier();
+    const k = model + ':' + keyFp(key);
+    const exp = Number(map[k]) || 0;
+    if (!exp) return false;
+    if (Date.now() >= exp) {
+      delete map[k];
+      saveZeroTier();
+      return false;
+    }
+    return true;
+  }
+  function markZeroTier(model, key) {
+    const map = loadZeroTier();
+    map[model + ':' + keyFp(key)] = Date.now() + ZERO_TIER_TTL_MS;
+    saveZeroTier();
+  }
+  function clearAllCooldowns() {
+    slotCooldowns.clear();
+    slotTransientCooldowns.clear();
+    zeroTierCache = {};
+    try { localStorage.removeItem(ZERO_TIER_KEY); } catch { }
+  }
+
   function slotKey(model, key) { return model + '::' + key; }
   function isCooledDown(model, key) {
+    if (isZeroTier(model, key)) return true;
     const exp = slotCooldowns.get(slotKey(model, key)) || 0;
     return Date.now() < exp;
   }
   function isHardCooledDown(model, key) {
+    if (isZeroTier(model, key)) return true;
     const sk = slotKey(model, key);
-    return isCooledDown(model, key) && !slotTransientCooldowns.has(sk);
+    const exp = slotCooldowns.get(sk) || 0;
+    return Date.now() < exp && !slotTransientCooldowns.has(sk);
   }
   function markCooldown(model, key, ms, isTransient = false) {
     const sk = slotKey(model, key);
@@ -127,33 +179,39 @@
     return chatSessions.get(profileId);
   }
 
-  function aiPostJson(url, headers, bodyObj) {
+  function aiPostJson(url, headers, bodyObj, timeoutMs = 35000) {
     const bodyStr = JSON.stringify(bodyObj);
     if (typeof window.AndroidBridge !== 'undefined' && typeof window.AndroidBridge.postJsonAsync === 'function') {
-      return new Promise((resolve, reject) => {
+      return new Promise(resolve => {
         const reqId = 'h' + (androidReqSeq++);
         const timer = setTimeout(() => {
           pendingHttp.delete(reqId);
-          reject(new Error('Request timed out (60s).'));
-        }, 60000);
+          resolve({ status: 0, text: 'TIMEOUT' });
+        }, timeoutMs);
         pendingHttp.set(reqId, {
           resolve: res => { clearTimeout(timer); resolve(res); },
-          reject: err => { clearTimeout(timer); reject(err); }
+          reject: err => { clearTimeout(timer); resolve({ status: 0, text: String(err?.message || 'NETWORK_ERROR') }); }
         });
         try {
           window.AndroidBridge.postJsonAsync(reqId, url, JSON.stringify(headers || {}), bodyStr);
         } catch (e) {
           clearTimeout(timer);
           pendingHttp.delete(reqId);
-          reject(e);
+          resolve({ status: 0, text: String(e?.message || 'BRIDGE_ERROR') });
         }
       });
     }
+    const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+    const timer = ctrl ? setTimeout(() => ctrl.abort(), timeoutMs) : null;
     return fetch(url, {
       method: 'POST',
       headers,
-      body: bodyStr
-    }).then(async res => ({ status: res.status, text: await res.text() }));
+      body: bodyStr,
+      ...(ctrl ? { signal: ctrl.signal } : {})
+    })
+      .then(async res => ({ status: res.status, text: await res.text() }))
+      .catch(err => ({ status: 0, text: String(err?.name === 'AbortError' ? 'TIMEOUT' : (err?.message || 'NETWORK_TIMEOUT')) }))
+      .finally(() => { if (timer) clearTimeout(timer); });
   }
 
   /* ==================== TOOL DECLARATIONS ==================== */
@@ -171,6 +229,7 @@
     'update_study_records',
     'manage_study_items'
   ]);
+  const ALL_KNOWN_TOOLS = new Set([...READ_TOOLS, ...MUTATION_TOOLS, 'navigate_to_section']);
 
   const TOOL_DEFS = [
     {
@@ -599,10 +658,27 @@
     };
     return [
       'StudyBloom AI Agent (2027 A/L Maths, Sinhala, fast & concise).',
-      '100% Database-Driven Control: You can directly edit the entire 31-week syllabus (edit_week_plan), permanently rewrite weekday base templates (edit_day_template), update exam date/start date/habits/topic list/golden rules (edit_plan_settings), replan missed days (replan_missed_work), override single dates (set_date_schedule_override), and manage alarms (manage_custom_alarm). All changes sync to Firebase Firestore and Android Alarms.',
       'Rules: 6h sleep (6AM gym/class -> 05:30 wake, 23:30 bed; normal -> 06:00 wake, 00:00 bed). Gym Mon(0)/Wed(2)/Sat(5) 06:00 (Theekshana 180m incl Ashinsha pickup/drop, Ashinsha 150m). Tue(1) 06-20 Chem+Maths class. Fri(4) 06-14 Physics class. Combined Maths #1 priority.',
-      'Use live summary below directly; do NOT call get_study_snapshot unless user asks for detailed weak topics/errors/alarms list.',
-      'Dates YYYY-MM-DD, times 24h HH:MM. Reply briefly in Sinhala.',
+      'For normal questions, explanations, or today\'s wake/bed/schedule (already in Live below), reply briefly in Sinhala with NO action block.',
+      'ONLY when changing/adding/deleting Firebase data, navigating, or reading extra weeks/knowledge not in Live, append ONE fenced block at the very end:',
+      '```studybloom_actions\n[{"name":"<tool>","args":{...}}]\n```',
+      'Actions:',
+      '- get_study_snapshot({})',
+      '- get_roadmap_weeks({fromWeek,toWeek})',
+      '- search_study_knowledge({query})',
+      '- navigate_to_section({target:"week|ai|miss|marks|tools|guide|docs|revision|mistakes|cards|sched"})',
+      '- replan_missed_work({missedDate,reason,distributionPlan:[{targetDate,period,start,end,task,kind,wake}]})',
+      '- set_date_schedule_override({date,clearOverride,wake,bed,gymOff,gymOn,gymStart,gymDuration,dayType,reason,replaceBlocks,extraTasks:[{period,start,end,task,kind}]})',
+      '- update_sleep_and_gym_config({classWake,normalWake,prepMins,sleepHours,gymEnabled,gymDays,gymStart,gymDuration})',
+      '- update_weekly_day_schedule({dayIndex,type,earlyClass,label,rampStage})',
+      '- swap_or_customize_week_topics({weekA,weekB})',
+      '- edit_week_plan({weekNumber,mp,ma,p,c,sp,cp,hol,resetWeek,weeks:[...]})',
+      '- edit_day_template({templateKey:"A|A_GYM|B_EARLY|B_AM|B_PM|C|D|SUN",resetTemplate,blocks:[{period,start,end,task,kind}]})',
+      '- edit_plan_settings({examDate,startDate,habits,topicAdd,topicUpdate,topicRemove,goldenRules})',
+      '- manage_custom_alarm({action:"add|delete",key,date,time,title,body,isAlarm,repeat:"once|daily"})',
+      '- update_study_records({weekIndex,dayIndex,logMinutes,habitsDoneAll,tickKey,tickValue,scoreWeek,scoreSubject,scorePart,scoreGot,scoreMax,scoreCause})',
+      '- manage_study_items({itemType:"flashcard|error|revision|error_and_revision|memory",subject,q,a,topic,mistake,fix,date,memoryNote})',
+      'Dates YYYY-MM-DD, times 24h HH:MM. period: morning|afternoon|night. kind: routine|gym|class|maths|physics|chemistry|review|break|sleep. Reply briefly in Sinhala.',
       'Live:' + JSON.stringify(mini),
       kb ? ('KB:' + kb.slice(0, 2000)) : ''
     ].filter(Boolean).join('\n');
@@ -989,6 +1065,29 @@
   }
 
   /* ==================== INTERACTIONS API PARSER & LOOP ==================== */
+  function extractTextAndActionCalls(rawText) {
+    const src = String(rawText || '');
+    const textCalls = [];
+    const fenceRe = /```(studybloom_actions|json)\s*([\s\S]*?)```/gi;
+    const cleanText = src.replace(fenceRe, (match, lang, inner) => {
+      let parsed;
+      try { parsed = JSON.parse(String(inner || '').trim()); } catch { return match; }
+      const arr = Array.isArray(parsed) ? parsed : (parsed && typeof parsed === 'object' ? [parsed] : null);
+      if (!arr || !arr.length) return match;
+      const valid = arr.every(item => item && typeof item === 'object' && typeof item.name === 'string' && ALL_KNOWN_TOOLS.has(item.name));
+      if (!valid) return match;
+      for (const item of arr) {
+        textCalls.push({
+          id: 'ta_' + uid().slice(0, 8),
+          name: item.name,
+          args: (item.args && typeof item.args === 'object') ? item.args : {}
+        });
+      }
+      return '';
+    }).trim();
+    return { cleanText, textCalls };
+  }
+
   function parseInteractionResponse(data) {
     const outText = [];
     const calls = [];
@@ -1014,11 +1113,14 @@
         else if (o.type === 'function_call') calls.push({ id: o.id || ('fc_' + uid().slice(0, 8)), name: o.name, args: o.arguments || o.args || {} });
       }
     }
-    return {
-      id: data?.id || '',
-      text: outText.join('\n').trim(),
-      calls
-    };
+    const joined = outText.join('\n').trim();
+    if (!calls.length && joined) {
+      const { cleanText, textCalls } = extractTextAndActionCalls(joined);
+      if (textCalls.length) {
+        return { id: data?.id || '', text: cleanText, calls: textCalls, fromTextActions: true };
+      }
+    }
+    return { id: data?.id || '', text: joined, calls, fromTextActions: false };
   }
 
   function shortModelLabel(model) {
@@ -1030,9 +1132,9 @@
 
   function getModelChain(cfg) {
     if (cfg.model === 'gemini-4-hydrogen') {
-      return ['gemini-4-hydrogen', 'gemini-4-neon', 'gemini-2.5-flash'];
+      return ['gemini-4-hydrogen', 'gemini-4-neon'];
     }
-    return ['gemini-4-neon', ...(cfg.autoFallbackHydrogen ? ['gemini-4-hydrogen'] : []), 'gemini-2.5-flash'];
+    return ['gemini-4-neon', ...(cfg.autoFallbackHydrogen ? ['gemini-4-hydrogen'] : [])];
   }
 
   function extractErrMsg(text) {
@@ -1072,7 +1174,14 @@
         });
       }
     }
-    return { id: '', text: outText.join('\n').trim(), calls };
+    const joined = outText.join('\n').trim();
+    if (!calls.length && joined) {
+      const { cleanText, textCalls } = extractTextAndActionCalls(joined);
+      if (textCalls.length) {
+        return { id: '', text: cleanText, calls: textCalls, fromTextActions: true };
+      }
+    }
+    return { id: '', text: joined, calls, fromTextActions: false };
   }
 
   async function callGenerateContentFallback(key, sys, inputVal, toolDefs) {
@@ -1100,6 +1209,9 @@
       if (onStatus) onStatus(`${shortModelLabel(model)} · Key #${keyIdx + 1}...`);
       const headers = { 'Content-Type': 'application/json', 'x-goog-api-key': key };
       const payload = { ...basePayload, model };
+      if (payload.generation_config?.thinking_level === 'minimal' && model === 'gemini-4-hydrogen') {
+        payload.generation_config = { ...payload.generation_config, thinking_level: 'low' };
+      }
       if (payload.previous_interaction_id && (key !== prevKey || model !== prevModel)) {
         delete payload.previous_interaction_id;
         if (typeof payload.input === 'string' && fallbackInputText) payload.input = fallbackInputText;
@@ -1108,7 +1220,7 @@
       let res = await aiPostJson(INTERACTIONS_URL, headers, payload);
 
       // Strip unsupported generation_config.thinking_level and retry same slot
-      if (res.status === 400 && payload.generation_config && /thinking_level|generation_config/i.test(res.text)) {
+      if (res.status === 400 && payload.generation_config && /thinking[_ ]level|generation_config/i.test(res.text)) {
         const stripped = { ...payload };
         delete stripped.generation_config;
         res = await aiPostJson(INTERACTIONS_URL, headers, stripped);
@@ -1130,13 +1242,20 @@
       lastStatus = res.status;
       lastMsg = extractErrMsg(res.text);
       if (res.status === 429) {
-        const isDaily = /daily|exhausted|quota/i.test(res.text);
-        markCooldown(model, key, isDaily ? 300000 : 90000, false);
+        if (/\blimit:\s*0\b|0 input tokens per minute on Free Tier/i.test(res.text)) {
+          markZeroTier(model, key);
+        } else {
+          const isDaily = /daily|exhausted|quota/i.test(res.text);
+          markCooldown(model, key, isDaily ? 300000 : 90000, false);
+        }
       } else if (res.status === 401 || res.status === 403) {
         markCooldown(model, key, 600000, false);
-      } else if (res.status === 503 || res.status === 500 || res.status === 502 || res.status === 504 || res.status === 0) {
+      } else if (res.status === 503 || res.status === 500 || res.status === 502 || res.status === 504) {
         markCooldown(model, key, 12000, true);
         await sleep(500);
+      } else if (res.status === 0) {
+        // Full timeout / dropped connection: do not retry in Pass 2 so dead connections move on promptly
+        await sleep(300);
       }
       return { ok: false, status: res.status, message: lastMsg };
     }
@@ -1249,7 +1368,6 @@
         const body = {
           model: usedModel,
           system_instruction: sys,
-          tools: TOOL_DEFS,
           input: nextInput
         };
         if (prevId) body.previous_interaction_id = prevId;
@@ -1329,10 +1447,21 @@
 
         // Fast single-hop exit: if only mutations/navigation were called, show Confirm Card immediately!
         if (!hasReadCalls) {
-          brokeWithPendingTool = true;
+          if (parsed.fromTextActions && usedTransport === 'interactions' && parsed.id) {
+            completedPrevId = parsed.id;
+            completedPrevKey = usedKey;
+            completedPrevModel = usedModel;
+          } else {
+            brokeWithPendingTool = true;
+          }
           break;
         }
-        if (usedTransport === 'interactions' && parsed.id) {
+        if (parsed.fromTextActions && usedTransport === 'interactions') {
+          prevId = parsed.id || '';
+          prevKey = usedKey;
+          prevModel = usedModel;
+          nextInput = 'Tool results:\n' + JSON.stringify(funcResults.map(f => ({ name: f.name, result: JSON.parse(f.result[0].text) }))) + '\nදැන් මේ දත්ත අනුව සිංහලෙන් කෙටි පිළිතුරක් දෙන්න (ආයෙත් read tool call කරන්න එපා).';
+        } else if (usedTransport === 'interactions' && parsed.id) {
           prevId = parsed.id;
           prevKey = usedKey;
           prevModel = usedModel;
@@ -1463,7 +1592,8 @@
     const cs = chatFor(session.id);
     const keyPool = getApiKeyPool(cfg);
     const hasKey = keyPool.length > 0;
-    const modelLabel = shortModelLabel(cfg.model);
+    const allNeonZero = cfg.model === 'gemini-4-neon' && hasKey && keyPool.every(k => isZeroTier('gemini-4-neon', k));
+    const modelLabel = allNeonZero ? '🚀 Hydrogen · Free Tier' : shortModelLabel(cfg.model);
     const speedLabel = cfg.thinkingLevel === 'minimal' ? 'Ultra Fast' : cfg.thinkingLevel === 'low' ? 'Fast' : cfg.thinkingLevel === 'medium' ? 'Balanced' : 'Deep';
 
     const setupBanner = hasKey ? '' :
@@ -1553,7 +1683,7 @@
       '</select></label>' +
       '<label class="field">Reply වේගය (Thinking Level)<select name="thinkingLevel">' +
         opts(cfg.thinkingLevel || 'low', [
-          ['minimal', '🚀 Ultra Fast (වැඩිම වේගය)'],
+          ['minimal', '🚀 Minimal (Neon පමණයි — Hydrogen auto Low වේ)'],
           ['low', '⚡ Fast (Default — වේගවත් & නිවැරදි)'],
           ['medium', 'Balanced (මධ්‍යම)'],
           ['high', 'Deep (අමාරු Maths ගණන් වලට)']
@@ -1562,8 +1692,7 @@
       tick('confirmBeforeChange', '🛡️ (A) කාලසටහන / Alarm වෙනස් කරද්දී මගෙන් Confirm අහන්න', cfg.confirmBeforeChange) +
       tick('autoFallbackHydrogen', 'Keys ඔක්කොගෙම Neon ඉවර වුණාම Hydrogen → 2.5 Flash වලට auto මාරු වෙන්න', cfg.autoFallbackHydrogen),
       v => {
-        slotCooldowns.clear();
-        slotTransientCooldowns.clear();
+        clearAllCooldowns();
         const entered = parseApiKeys(v.apiKey || '');
         const merged = [...new Set([...entered, ...getBuiltInKeys()])];
         saveAiCfg({
@@ -1618,11 +1747,10 @@
     if (act === 'settings') return openAiSettingsModal();
     if (act === 'speed') {
       const cfg = getAiCfg();
-      slotCooldowns.clear();
-      slotTransientCooldowns.clear();
+      clearAllCooldowns();
       if (cfg.model === 'gemini-4-neon' && cfg.thinkingLevel === 'low') {
-        saveAiCfg({ ...cfg, model: 'gemini-4-hydrogen', thinkingLevel: 'minimal' });
-        toast('🚀 Ultra Fast Mode (Gemini 4 Hydrogen · minimal)');
+        saveAiCfg({ ...cfg, model: 'gemini-4-hydrogen', thinkingLevel: 'low' });
+        toast('🚀 Direct Hydrogen Mode (Gemini 4 Hydrogen · low)');
       } else {
         saveAiCfg({ ...cfg, model: 'gemini-4-neon', thinkingLevel: 'low' });
         toast('⚡ Fast Mode (Gemini 4 Neon · low)');

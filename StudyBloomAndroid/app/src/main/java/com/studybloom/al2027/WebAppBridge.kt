@@ -58,7 +58,7 @@ class WebAppBridge(
                     requestMethod = "POST"
                     doOutput = true
                     connectTimeout = 15_000
-                    readTimeout = 55_000
+                    readTimeout = 35_000
                     setRequestProperty("Content-Type", "application/json")
                 }
                 try {
